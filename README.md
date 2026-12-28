@@ -114,7 +114,8 @@ If `AEMU_SECRET_HASH` is not set, the runner prints a pairing code in its log wh
 | `AEMU_STUN_PORT` | UDP port for direct-connection checks (default 3478; 0 turns them off) |
 | `AEMU_STUN_HOST` | Name or address phones are told to use for those checks. Needed when the domain goes through a proxy such as Cloudflare |
 | `AEMU_RELAY_KB_PER_SECOND` | Speed cap for each relayed link, each way (default 2048) |
-| `AEMU_PROXIES` | How many proxies sit in front of the runner (default 1, which fits Coolify). It tells the runner which address in the forwarded list is the real visitor. Use 2 if a service such as Cloudflare is in front of Coolify, and 0 if nothing is in front |
+| `AEMU_PROXIES` | How many proxies sit in front of the runner, so limits count the real visitor. Leave it unset: the runner measures it on start by calling its own public address, and the log says what it found. Set it only to fix the number by hand |
+| `AEMU_PUBLIC_URL` | The runner's public address, used for that measuring. On Coolify it is found automatically |
 | `AEMU_EXTRA_CA` | Path to an extra certificate to trust, for networks that inspect HTTPS |
 
 ## Where the code comes from

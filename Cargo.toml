@@ -19,6 +19,7 @@ futures-util = "0.3"
 base64 = "0.22"
 rand = "0.8"
 sha2 = "0.10"
+crypto_box = { version = "0.9", features = ["seal"] }
 urlencoding = "2"
 dirs = "5"
 open = "5"

@@ -80,7 +80,8 @@ struct Runner {
     env_hash: String,
     invites: Mutex<Vec<Invite>>,
     watch: Mutex<HashMap<IpAddr, Seen>>,
-    hops: usize,
+    hops: std::sync::atomic::AtomicUsize,
+    probe: Mutex<String>,
     per_minute: usize,
     max_misses: u32,
     limits: bool,
@@ -161,7 +162,60 @@ async fn about_for(runner: &Runner, device: &str, owner: bool) -> Value {
     found
 }
 
-async fn health(State(runner): Shared) -> Response {
+fn measure(runner: &Runner, peer: SocketAddr, headers: &HeaderMap) {
+    let Some(given) = headers.get("x-aemu-probe").and_then(|value| value.to_str().ok()) else { return };
+    let mut wanted = runner.probe.lock().unwrap();
+    if wanted.is_empty() || wanted.as_str() != given {
+        return;
+    }
+    wanted.clear();
+    let found = if nearby(&peer.ip()) { headers.get_all("x-forwarded-for").iter().filter_map(|value| value.to_str().ok()).flat_map(|value| value.split(',')).filter(|part| part.trim().parse::<IpAddr>().is_ok()).count() } else { 0 };
+    let before = runner.hops.swap(found, std::sync::atomic::Ordering::Relaxed);
+    if before != found {
+        println!("Measured {found} proxy step(s) in front of this runner (was {before}).");
+    }
+}
+
+fn public_address() -> Option<String> {
+    for name in ["AEMU_PUBLIC_URL", "COOLIFY_URL", "COOLIFY_FQDN"] {
+        let given = std::env::var(name).unwrap_or_default();
+        let first = given.split(',').next().unwrap_or("").trim().trim_end_matches('/');
+        if first.is_empty() {
+            continue;
+        }
+        return Some(if first.contains("://") { first.to_string() } else { format!("https://{first}") });
+    }
+    None
+}
+
+async fn self_check(runner: Arc<Runner>, address: String) {
+    let mut failures = 0;
+    let mut said = false;
+    loop {
+        tokio::time::sleep(Duration::from_secs(if failures == 0 { 5 } else { 60 })).await;
+        let nonce = random_hex(16);
+        *runner.probe.lock().unwrap() = nonce.clone();
+        let reached = runner.core.http.get(format!("{address}/health")).timeout(Duration::from_secs(15)).header("x-aemu-probe", &nonce).send().await.map(|found| found.status().is_success()).unwrap_or(false);
+        let answered = runner.probe.lock().unwrap().is_empty();
+        runner.probe.lock().unwrap().clear();
+        if reached && answered {
+            if !said {
+                said = true;
+                println!("Proxies in front of this runner: {} (measured).", runner.hops.load(std::sync::atomic::Ordering::Relaxed));
+            }
+            failures = 0;
+            tokio::time::sleep(Duration::from_secs(6 * 60 * 60)).await;
+        } else {
+            failures += 1;
+            if failures == 3 {
+                println!("Could not measure the proxies in front of this runner by calling {address}. Keeping {} step(s). Set AEMU_PROXIES to fix it by hand.", runner.hops.load(std::sync::atomic::Ordering::Relaxed));
+            }
+        }
+    }
+}
+
+async fn health(State(runner): Shared, ConnectInfo(peer): ConnectInfo<SocketAddr>, headers: HeaderMap) -> Response {
+    measure(&runner, peer, &headers);
     answer(StatusCode::OK, about(&runner))
 }
 
@@ -174,7 +228,8 @@ fn nearby(ip: &IpAddr) -> bool {
 
 fn client(runner: &Runner, peer: SocketAddr, headers: &HeaderMap) -> IpAddr {
     let direct = peer.ip();
-    if runner.hops == 0 || !nearby(&direct) {
+    let hops = runner.hops.load(std::sync::atomic::Ordering::Relaxed);
+    if hops == 0 || !nearby(&direct) {
         return direct;
     }
     let chain: Vec<IpAddr> = headers
@@ -184,8 +239,8 @@ fn client(runner: &Runner, peer: SocketAddr, headers: &HeaderMap) -> IpAddr {
         .flat_map(|value| value.split(','))
         .filter_map(|part| part.trim().parse::<IpAddr>().ok())
         .collect();
-    if chain.len() >= runner.hops {
-        chain[chain.len() - runner.hops]
+    if chain.len() >= hops {
+        chain[chain.len() - hops]
     } else {
         chain.first().copied().unwrap_or(direct)
     }
@@ -723,7 +778,8 @@ async fn main() {
         env_hash,
         invites: Mutex::new(Vec::new()),
         watch: Mutex::new(HashMap::new()),
-        hops: std::env::var("AEMU_PROXIES").ok().and_then(|given| given.trim().parse().ok()).unwrap_or(1),
+        hops: std::sync::atomic::AtomicUsize::new(std::env::var("AEMU_PROXIES").ok().and_then(|given| given.trim().parse().ok()).unwrap_or(1)),
+        probe: Mutex::new(String::new()),
         per_minute,
         max_misses,
         limits,
@@ -740,6 +796,17 @@ async fn main() {
         stun_host: std::env::var("AEMU_STUN_HOST").unwrap_or_default().trim().to_string(),
     });
     let runner_relay_on = runner.relay_on.load(std::sync::atomic::Ordering::Relaxed);
+    let hops_now = runner.hops.load(std::sync::atomic::Ordering::Relaxed);
+    let hops_fixed = std::env::var("AEMU_PROXIES").map(|given| given.trim().parse::<usize>().is_ok()).unwrap_or(false);
+    let hops_said = match (hops_fixed, public_address()) {
+        (true, _) => format!("Proxies in front of this runner: {hops_now} (set by AEMU_PROXIES)."),
+        (false, Some(address)) => {
+            let said = format!("Proxies in front of this runner: assuming {hops_now} until measured by calling {address}.");
+            tokio::spawn(self_check(runner.clone(), address));
+            said
+        }
+        (false, None) => format!("Proxies in front of this runner: assuming {hops_now}. Set AEMU_PUBLIC_URL to this runner's public address to have it measured, or AEMU_PROXIES to fix it by hand."),
+    };
     let app = Router::new().route("/health", get(health)).route("/pair", post(pair)).route("/relay", get(relay_ws)).route("/api/:name", post(api)).with_state(runner);
     let listener = match tokio::net::TcpListener::bind(("0.0.0.0", port)).await {
         Ok(found) => found,
@@ -756,6 +823,7 @@ async fn main() {
     } else {
         println!("WARNING: pairing limits are OFF (AEMU_PAIR_LIMITS=off). Wrong tries are not limited and no address is blocked. Use this for testing only.");
     }
+    println!("{hops_said}");
     println!("Relay: {}. Direct-connection checks: {}.", if runner_relay_on { "on" } else { "off (turn it on in AEMU's Monitor)" }, if stun_port == 0 { "off".to_string() } else { format!("UDP port {stun_port}") });
     if by_secret {
         println!("Pairing: with this runner's secret. In AEMU open Settings, Runners, click +, and enter this runner's address and the secret.");

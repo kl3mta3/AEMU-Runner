@@ -822,6 +822,7 @@ impl Core {
             "download" => self.download(&body).await,
             "createRepo" => self.create_repo(&body).await,
             name if name.starts_with("git") => self.git(name, &body).await,
+            name if name.starts_with("vault") => self.vault(name, &body).await,
             name if name.starts_with("runner") => self.remote(name, &body).await,
             name if crate::schedule::owns(name) => self.extra(name, &body).await,
             "reveal" => self.reveal(&body),
@@ -1259,6 +1260,102 @@ impl Core {
         let private = body.get("private").and_then(Value::as_bool).unwrap_or(true);
         let made = self.gh(Method::POST, &path, Some(json!({ "name": name, "private": private, "auto_init": true }))).await?;
         Ok(json!({ "repo": slim_repo(&made) }))
+    }
+
+    async fn vault(&self, name: &str, body: &Value) -> Res {
+        let repo = need_repo(body)?;
+        let place = text(body, "env").trim().to_string();
+        if place.len() > 255 || place.contains(['/', '\\']) {
+            return Err(fail("That is not an environment name GitHub accepts"));
+        }
+        let base = if place.is_empty() { format!("/repos/{repo}/actions") } else { format!("/repos/{repo}/environments/{}", urlencoding::encode(&place)) };
+        let where_said = if place.is_empty() { repo.clone() } else { format!("the environment {place} in {repo}") };
+        let explain = |error: Fail| match error.status {
+            403 => fail(format!("This sign-in is not allowed to manage secrets and variables for {where_said}. Use the normal AEMU sign-in, or give your token the Secrets, Variables and Environments permissions.")),
+            404 => fail(format!("GitHub did not find that in {where_said}. It may have been removed, or this sign-in cannot see it.")),
+            _ => error,
+        };
+        let named = || -> Res<String> {
+            let given = text(body, "name").trim().to_uppercase();
+            let shaped = !given.is_empty() && given.len() <= 255 && given.chars().all(|c| c.is_ascii_alphanumeric() || c == '_') && !given.starts_with(|c: char| c.is_ascii_digit());
+            if !shaped {
+                return Err(fail("A name can only use letters, numbers and underscores, and cannot start with a number"));
+            }
+            if given.starts_with("GITHUB_") {
+                return Err(fail("Names that start with GITHUB_ are reserved by GitHub"));
+            }
+            Ok(given)
+        };
+        match name {
+            "vaultList" => {
+                let (secrets_path, variables_path, places_path) = (format!("{base}/secrets?per_page=100"), format!("{base}/variables?per_page=100"), format!("/repos/{repo}/environments?per_page=100"));
+                let (secrets, variables, places) = tokio::join!(self.gh(Method::GET, &secrets_path, None), self.gh(Method::GET, &variables_path, None), self.gh(Method::GET, &places_path, None));
+                let secrets = secrets.map_err(explain)?;
+                let variables = variables.map_err(explain)?;
+                let slim = |found: &Value, key: &str, valued: bool| -> Vec<Value> {
+                    items(found, key)
+                        .iter()
+                        .map(|each| {
+                            let mut made = json!({ "name": each["name"], "updated": each["updated_at"] });
+                            if valued {
+                                made["value"] = each["value"].clone();
+                            }
+                            made
+                        })
+                        .collect()
+                };
+                let environments: Vec<Value> = places.as_ref().map(|found| items(found, "environments").iter().map(|each| each["name"].clone()).collect()).unwrap_or_default();
+                Ok(json!({ "repo": repo, "env": place, "secrets": slim(&secrets, "secrets", false), "variables": slim(&variables, "variables", true), "environments": environments, "environmentsOk": places.is_ok() }))
+            }
+            "vaultSecretSave" => {
+                let wanted = named()?;
+                let Some(value) = body["value"].as_str().filter(|value| !value.is_empty()) else { return Err(fail("Enter the secret's value")) };
+                if value.len() > 48 * 1024 {
+                    return Err(fail("A secret can be at most 48 KB"));
+                }
+                let key = self.gh(Method::GET, &format!("{base}/secrets/public-key"), None).await.map_err(explain)?;
+                let raw = base64::engine::general_purpose::STANDARD.decode(text(&key, "key")).map_err(|_| fail("GitHub's key for secrets could not be read"))?;
+                let bytes: [u8; 32] = raw.try_into().map_err(|_| fail("GitHub's key for secrets could not be read"))?;
+                let sealed = crypto_box::PublicKey::from(bytes).seal(&mut crypto_box::aead::OsRng, value.as_bytes()).map_err(|_| fail("The secret could not be encrypted"))?;
+                let sent = json!({ "encrypted_value": base64::engine::general_purpose::STANDARD.encode(sealed), "key_id": key["key_id"] });
+                self.gh(Method::PUT, &format!("{base}/secrets/{wanted}"), Some(sent)).await.map_err(explain)?;
+                Ok(json!({ "name": wanted }))
+            }
+            "vaultSecretDelete" => {
+                let wanted = named()?;
+                self.gh(Method::DELETE, &format!("{base}/secrets/{wanted}"), None).await.map_err(explain)?;
+                Ok(json!({}))
+            }
+            "vaultVarSave" => {
+                let wanted = named()?;
+                let Some(value) = body["value"].as_str() else { return Err(fail("Enter the variable's value")) };
+                if value.len() > 48 * 1024 {
+                    return Err(fail("A variable can be at most 48 KB"));
+                }
+                let sent = json!({ "name": wanted, "value": value });
+                match self.gh(Method::POST, &format!("{base}/variables"), Some(sent.clone())).await {
+                    Ok(_) => {}
+                    Err(error) if error.status == 409 || error.status == 422 => {
+                        self.gh(Method::PATCH, &format!("{base}/variables/{wanted}"), Some(sent)).await.map_err(explain)?;
+                    }
+                    Err(error) => return Err(explain(error)),
+                }
+                Ok(json!({ "name": wanted }))
+            }
+            "vaultVarDelete" => {
+                let wanted = named()?;
+                self.gh(Method::DELETE, &format!("{base}/variables/{wanted}"), None).await.map_err(explain)?;
+                Ok(json!({}))
+            }
+            "vaultEnvCreate" => {
+                if place.is_empty() {
+                    return Err(fail("Give the environment a name"));
+                }
+                self.gh(Method::PUT, &format!("/repos/{repo}/environments/{}", urlencoding::encode(&place)), None).await.map_err(explain)?;
+                Ok(json!({ "env": place }))
+            }
+            _ => Err(Fail { status: 404, message: "Not found".into() }),
+        }
     }
 
     pub(crate) fn clone_path(&self, repo: &str) -> Option<PathBuf> {
