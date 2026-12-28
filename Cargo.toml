@@ -16,6 +16,8 @@ tokio = { version = "1", features = ["full"] }
 reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
 axum = { version = "0.7", features = ["ws"] }
 futures-util = "0.3"
+turn = "0.8"
+webrtc-util = "0.9"
 base64 = "0.22"
 rand = "0.8"
 sha2 = "0.10"
@@ -31,6 +33,9 @@ chrono-tz = "0.10"
 iana-time-zone = "0.1"
 lettre = { version = "0.11", default-features = false, features = ["builder", "hostname", "smtp-transport", "tokio1-rustls-tls"] }
 aes-gcm = "0.10"
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.59", features = ["Win32_Networking_WinSock", "Win32_System_IO", "Win32_Foundation"] }
 
 [profile.release]
 strip = true

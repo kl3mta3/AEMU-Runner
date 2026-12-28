@@ -5,6 +5,7 @@ COPY Cargo.toml Cargo.lock ./
 COPY src ./src
 COPY engine ./engine
 COPY workflows ./workflows
+COPY assets ./assets
 RUN cargo build --release --locked
 
 FROM debian:bookworm-slim
@@ -15,5 +16,7 @@ ENV AEMU_HOME=/data AEMU_PORT=4790
 VOLUME /data
 EXPOSE 4790
 EXPOSE 3478/udp
+EXPOSE 3479/udp
+EXPOSE 49160-49200/udp
 HEALTHCHECK --interval=30s --timeout=5s --start-period=10s CMD curl -fsS http://127.0.0.1:4790/health || exit 1
 CMD ["aemu-runner"]

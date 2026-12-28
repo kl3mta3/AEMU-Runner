@@ -819,6 +819,7 @@ impl Core {
             "runs" => self.runs(&body).await,
             "cancel" => self.cancel(&body).await,
             "run" => self.run(&body).await,
+            "jobLog" => self.job_log(&body).await,
             "download" => self.download(&body).await,
             "createRepo" => self.create_repo(&body).await,
             name if name.starts_with("git") => self.git(name, &body).await,
@@ -1721,6 +1722,29 @@ impl Core {
         Ok(Value::Array(runs))
     }
 
+    async fn job_log(&self, body: &Value) -> Res {
+        let repo = need_repo(body)?;
+        let job = body["job"].as_u64().ok_or_else(|| fail("Pick a job first"))?;
+        match self.gh(Method::GET, &format!("/repos/{repo}/actions/jobs/{job}/logs"), None).await {
+            Ok(Value::String(found)) => {
+                const KEEP: usize = 700 * 1024;
+                let total = found.len();
+                let mut from = total.saturating_sub(KEEP);
+                while from < total && !found.is_char_boundary(from) {
+                    from += 1;
+                }
+                if from > 0 {
+                    from = found[from..].find('\n').map(|at| from + at + 1).unwrap_or(from);
+                }
+                Ok(json!({ "ready": true, "text": &found[from..], "cut": from > 0, "size": total }))
+            }
+            Ok(_) => Ok(json!({ "ready": false })),
+            Err(error) if error.status == 404 => Ok(json!({ "ready": false })),
+            Err(error) if error.status == 410 => Err(fail("GitHub has deleted this job's log. Logs are kept for a limited time.")),
+            Err(error) => Err(error),
+        }
+    }
+
     async fn run(&self, body: &Value) -> Res {
         let repo = need_repo(body)?;
         let id = need_id(body)?;
@@ -1734,7 +1758,7 @@ impl Core {
                 let labels: Vec<String> = items(job, "labels").iter().filter_map(|label| label.as_str().map(String::from)).collect();
                 let steps: Vec<Value> = items(job, "steps")
                     .iter()
-                    .map(|step| json!({ "name": step["name"], "status": step["status"], "conclusion": step["conclusion"] }))
+                    .map(|step| json!({ "name": step["name"], "number": step["number"], "status": step["status"], "conclusion": step["conclusion"], "started": step["started_at"], "ended": step["completed_at"] }))
                     .collect();
                 json!({
                     "id": job["id"],
@@ -1742,6 +1766,9 @@ impl Core {
                     "status": job["status"],
                     "conclusion": job["conclusion"],
                     "runner": labels.join(", "),
+                    "started": job["started_at"],
+                    "ended": job["completed_at"],
+                    "url": job["html_url"],
                     "steps": steps
                 })
             })

@@ -1,10 +1,10 @@
 use crate::core::{fail, items, random_hex, sha_hex, text, Core, Res};
 use serde_json::{json, Value};
 
-const REMOTE_OPS: [&str; 36] = [
+const REMOTE_OPS: [&str; 38] = [
     "state", "loginDevice", "devicePoll", "logout", "taskList", "taskSave", "taskDelete", "taskCopy", "taskRun", "taskStop", "savedList", "notifyList", "notifySave",
     "notifyDelete", "notifyTest", "historyList", "statsList", "settingsGet", "settingsSet", "deviceList", "deviceRevoke", "deviceForget", "jobStart", "jobStatus", "jobStop", "about",
-    "monitor", "cacheInfo", "cacheClear", "deviceInvite", "deviceRevokeTag", "secretSet", "blockClear", "relaySet", "repoList", "repoClone",
+    "monitor", "cacheInfo", "cacheClear", "deviceInvite", "deviceRevokeTag", "secretSet", "blockClear", "relaySet", "repoList", "repoClone", "turnPass", "turnSet",
 ];
 
 fn private_host(host: &str) -> bool {
@@ -85,6 +85,19 @@ impl Core {
             }
             "runnerCall" => self.runner_call(text(body, "id"), text(body, "op"), body.get("body").cloned().unwrap_or(json!({}))).await,
             "runnerSend" => self.runner_send(body).await,
+            "runnerTurn" => {
+                let mut servers = Vec::new();
+                for runner in self.db.list("runner") {
+                    let asked = tokio::time::timeout(std::time::Duration::from_secs(6), self.runner_call(text(&runner, "id"), "turnPass", json!({}))).await;
+                    if let Ok(Ok(found)) = asked {
+                        if found["urls"].is_array() {
+                            servers.push(json!({ "urls": found["urls"], "username": found["username"], "credential": found["credential"], "runner": text(&runner, "name") }));
+                            break;
+                        }
+                    }
+                }
+                Ok(json!({ "servers": servers }))
+            }
             "runnerSecret" => {
                 let secret = random_hex(32);
                 self.store.save("runner.pending.secret", Some(&secret));

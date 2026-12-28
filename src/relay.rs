@@ -41,7 +41,7 @@ pub struct Relay {
 pub enum Hello {
     Host { room: String, token: String },
     Attach { room: String, token: String, link: String },
-    Guest { room: String },
+    Guest { room: String, token: String },
 }
 
 fn room_ok(room: &str) -> bool {
@@ -64,7 +64,7 @@ pub fn read_hello(text: &str) -> Option<Hello> {
             Some(_) => None,
             None => Some(Hello::Host { room, token }),
         },
-        "guest" => Some(Hello::Guest { room }),
+        "guest" => Some(Hello::Guest { room, token }),
         _ => None,
     }
 }
@@ -80,7 +80,7 @@ pub async fn refuse(mut socket: WebSocket, message: &str) {
 
 pub async fn first(socket: &mut WebSocket) -> Option<String> {
     match tokio::time::timeout(HELLO_WAIT, socket.recv()).await {
-        Ok(Some(Ok(Message::Text(text)))) if text.len() <= 2048 => Some(text),
+        Ok(Some(Ok(Message::Text(text)))) if text.len() <= 12 * 1024 => Some(text),
         _ => None,
     }
 }
@@ -293,5 +293,109 @@ pub async fn stun(port: u16) {
         let length = (reply.len() - 20) as u16;
         reply[2..4].copy_from_slice(&length.to_be_bytes());
         let _ = socket.send_to(&reply, from).await;
+    }
+}
+
+#[cfg(windows)]
+fn steady(socket: &tokio::net::UdpSocket) {
+    use std::os::windows::io::AsRawSocket;
+    use windows_sys::Win32::Networking::WinSock::{WSAIoctl, SIO_UDP_CONNRESET};
+    let off: u32 = 0;
+    let mut done: u32 = 0;
+    unsafe {
+        WSAIoctl(socket.as_raw_socket() as usize, SIO_UDP_CONNRESET, &off as *const u32 as *const core::ffi::c_void, 4, std::ptr::null_mut(), 0, &mut done, std::ptr::null_mut(), None);
+    }
+}
+
+#[cfg(not(windows))]
+fn steady(_socket: &tokio::net::UdpSocket) {}
+
+struct Gate {
+    secret: Arc<Mutex<String>>,
+}
+
+impl turn::auth::AuthHandler for Gate {
+    fn auth_handle(&self, username: &str, realm: &str, from: std::net::SocketAddr) -> Result<Vec<u8>, turn::Error> {
+        let secret = self.secret.lock().unwrap().clone();
+        if secret.is_empty() {
+            return Err(turn::Error::Other("the video relay is turned off".into()));
+        }
+        turn::auth::LongTermAuthHandler::new(secret).auth_handle(username, realm, from)
+    }
+}
+
+pub struct Video {
+    pub host: String,
+    pub port: u16,
+    pub low: u16,
+    pub high: u16,
+    secret: Arc<Mutex<String>>,
+    server: tokio::sync::Mutex<Option<turn::server::Server>>,
+}
+
+impl Video {
+    pub fn new(host: String, port: u16, low: u16, high: u16) -> Video {
+        Video { host, port, low, high, secret: Arc::new(Mutex::new(String::new())), server: tokio::sync::Mutex::new(None) }
+    }
+
+    pub fn running(&self) -> bool {
+        !self.secret.lock().unwrap().is_empty()
+    }
+
+    pub async fn start(&self) -> Result<(), String> {
+        use turn::relay::relay_range::RelayAddressGeneratorRanges;
+        use turn::server::config::{ConnConfig, ServerConfig};
+        let mut held = self.server.lock().await;
+        if held.is_none() {
+            let address = tokio::net::lookup_host((self.host.as_str(), 0))
+                .await
+                .map_err(|error| format!("The video relay's address {} could not be looked up: {error}", self.host))?
+                .map(|found| found.ip())
+                .find(|ip| ip.is_ipv4())
+                .ok_or_else(|| format!("The video relay's address {} has no IPv4 address", self.host))?;
+            let socket = tokio::net::UdpSocket::bind(("0.0.0.0", self.port)).await.map_err(|error| format!("The video relay could not listen on UDP port {}: {error}", self.port))?;
+            steady(&socket);
+            let made = turn::server::Server::new(ServerConfig {
+                conn_configs: vec![ConnConfig {
+                    conn: Arc::new(socket),
+                    relay_addr_generator: Box::new(RelayAddressGeneratorRanges {
+                        relay_address: address,
+                        min_port: self.low,
+                        max_port: self.high,
+                        max_retries: 20,
+                        address: "0.0.0.0".to_owned(),
+                        net: Arc::new(webrtc_util::vnet::net::Net::new(None)),
+                    }),
+                }],
+                realm: "aemu".to_owned(),
+                auth_handler: Arc::new(Gate { secret: self.secret.clone() }),
+                channel_bind_timeout: Duration::from_secs(0),
+                alloc_close_notify: None,
+            })
+            .await
+            .map_err(|error| format!("The video relay could not start: {error}"))?;
+            *held = Some(made);
+        }
+        let secret: String = {
+            use rand::RngCore;
+            let mut bytes = [0u8; 32];
+            rand::thread_rng().fill_bytes(&mut bytes);
+            bytes.iter().map(|byte| format!("{byte:02x}")).collect()
+        };
+        *self.secret.lock().unwrap() = secret;
+        Ok(())
+    }
+
+    pub fn stop(&self) {
+        self.secret.lock().unwrap().clear();
+    }
+
+    pub fn pass(&self, minutes: u64) -> Option<Value> {
+        let secret = self.secret.lock().unwrap().clone();
+        if secret.is_empty() {
+            return None;
+        }
+        let (username, credential) = turn::auth::generate_long_term_credentials(&secret, Duration::from_secs(minutes * 60)).ok()?;
+        Some(json!({ "urls": [format!("turn:{}:{}?transport=udp", self.host, self.port)], "username": username, "credential": credential, "minutes": minutes }))
     }
 }

@@ -24,8 +24,121 @@ async fn post(http: &reqwest::Client, request: reqwest::RequestBuilder) -> Resul
     Err(format!("The service answered {}: {}", status.as_u16(), body))
 }
 
-async fn email(dest: &Value, secret: Option<String>, title: &str, body: &str) -> Result<(), String> {
-    use lettre::message::Mailbox;
+const BANNER: &[u8] = include_bytes!("../../assets/email-banner.jpg");
+
+fn escape(given: &str) -> String {
+    given.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;").replace('"', "&quot;")
+}
+
+fn tone(trigger: &str) -> (&'static str, &'static str, &'static str, &'static str) {
+    match trigger {
+        "fault" => ("Fault", "#c8323b", "#fdecee", "a fault"),
+        "workflow_error" => ("Run failed", "#c8323b", "#fdecee", "a run that failed"),
+        "repo_error" => ("Repository problem", "#b25c00", "#fff3e0", "a repository problem"),
+        "build_success" => ("Build ready", "#0b7a4b", "#e6f7ef", "a finished build"),
+        "run_success" => ("Run succeeded", "#0b7a4b", "#e6f7ef", "a run that succeeded"),
+        "repo_success" => ("Repository updated", "#0b7a4b", "#e6f7ef", "a repository update"),
+        "log_on" => ("Sign-in", "#0b4fd6", "#e8f0ff", "a sign-in"),
+        "test" => ("Test", "#0b4fd6", "#e8f0ff", "a test"),
+        _ => ("Notice", "#0b4fd6", "#e8f0ff", "a Scheduled Task's Notify event"),
+    }
+}
+
+fn repo_in(body: &str) -> Option<String> {
+    let shaped = |given: &str| -> Option<String> {
+        let (owner, name) = given.split_once('/')?;
+        let fine = |part: &str, extra: &[char]| !part.is_empty() && part.len() <= 100 && part.chars().all(|c| c.is_ascii_alphanumeric() || extra.contains(&c));
+        (fine(owner, &['-']) && fine(name, &['-', '_', '.']) && !name.ends_with('.')).then(|| format!("{owner}/{name}"))
+    };
+    let words: Vec<&str> = body.split_whitespace().collect();
+    for (at, word) in words.iter().enumerate() {
+        let after_in = at > 0 && words[at - 1] == "in";
+        let bracketed = word.starts_with('(') && (word.ends_with(')') || word.ends_with("):"));
+        let leading = at == 0 && word.ends_with(':');
+        if !(after_in || bracketed || leading) {
+            continue;
+        }
+        let bare = word.trim_matches(|c| c == '(' || c == ')' || c == ':' || c == ',');
+        if let Some(found) = shaped(bare) {
+            return Some(found);
+        }
+    }
+    None
+}
+
+pub fn email_html(dest: &Value, trigger: &str, title: &str, body: &str) -> String {
+    let (label, strong, soft, why) = tone(trigger);
+    let sender = std::env::var("AEMU_NAME").ok().filter(|name| !name.trim().is_empty()).map(|name| format!("the AEMU runner {name}")).unwrap_or_else(|| {
+        format!("AEMU on {}", std::env::var("COMPUTERNAME").or_else(|_| std::env::var("HOSTNAME")).unwrap_or_else(|_| "your computer".into()))
+    });
+    let when = chrono::Local::now().format("%A %e %B %Y, %H:%M").to_string();
+    let lines = escape(body).replace("\r\n", "\n").replace('\n', "<br>");
+    let peek = escape(&body.chars().take(140).collect::<String>());
+    let button = repo_in(body)
+        .map(|repo| {
+            format!(
+                r##"<tr><td style="padding:4px 32px 26px 32px;"><table role="presentation" cellpadding="0" cellspacing="0" border="0"><tr><td bgcolor="#0b4fd6" style="border-radius:8px;"><a href="https://github.com/{repo}/actions" style="display:inline-block;padding:12px 22px;font-family:Arial,Helvetica,sans-serif;font-size:15px;font-weight:bold;color:#ffffff;text-decoration:none;border-radius:8px;">Open {shown} on GitHub</a></td></tr></table></td></tr>"##,
+                repo = repo,
+                shown = escape(&repo)
+            )
+        })
+        .unwrap_or_default();
+    let named = text(dest, "name");
+    let because = if named.is_empty() { format!("You are getting this because a notification in AEMU is set to email you about {why}.") } else { format!("You are getting this because the notification &ldquo;{}&rdquo; in AEMU is set to email you about {why}.", escape(named)) };
+    format!(
+        r##"<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="color-scheme" content="light">
+<title>{title}</title>
+</head>
+<body style="margin:0;padding:0;background-color:#eef1f6;">
+<div style="display:none;max-height:0;overflow:hidden;opacity:0;color:#eef1f6;font-size:1px;line-height:1px;">{peek}</div>
+<table role="presentation" width="100%" cellpadding="0" cellspacing="0" border="0" bgcolor="#eef1f6" style="background-color:#eef1f6;">
+<tr><td align="center" style="padding:24px 12px;">
+<table role="presentation" width="600" cellpadding="0" cellspacing="0" border="0" style="width:100%;max-width:600px;background-color:#ffffff;border-radius:14px;overflow:hidden;border:1px solid #d9deea;">
+<tr><td bgcolor="#020430" style="background-color:#020430;padding:0;line-height:0;font-size:0;"><img src="cid:aemu-banner" width="600" alt="AEMU. Run anywhere. Monitor everything." style="display:block;width:100%;max-width:600px;height:auto;border:0;color:#ffffff;font-family:Arial,Helvetica,sans-serif;font-size:22px;line-height:60px;text-align:center;"></td></tr>
+<tr><td style="background-color:{strong};height:6px;line-height:6px;font-size:0;">&nbsp;</td></tr>
+<tr><td style="padding:28px 32px 6px 32px;font-family:Arial,Helvetica,sans-serif;">
+<span style="display:inline-block;background-color:{soft};color:{strong};font-size:12px;font-weight:bold;letter-spacing:0.08em;text-transform:uppercase;padding:5px 11px;border-radius:999px;">{label}</span>
+<h1 style="margin:14px 0 0 0;font-family:Arial,Helvetica,sans-serif;font-size:24px;line-height:31px;color:#0a1030;font-weight:bold;">{title}</h1>
+</td></tr>
+<tr><td style="padding:12px 32px 22px 32px;font-family:Arial,Helvetica,sans-serif;font-size:16px;line-height:25px;color:#27304d;">
+<div style="border-left:4px solid {strong};background-color:{soft};padding:14px 16px;border-radius:0 8px 8px 0;word-break:break-word;">{lines}</div>
+</td></tr>
+{button}
+<tr><td style="padding:0 32px 24px 32px;">
+<table role="presentation" width="100%" cellpadding="0" cellspacing="0" border="0" style="border-top:1px solid #e3e7f0;">
+<tr><td style="padding:14px 0 0 0;font-family:Arial,Helvetica,sans-serif;font-size:13px;line-height:20px;color:#5b6480;width:90px;" valign="top">When</td><td style="padding:14px 0 0 0;font-family:Arial,Helvetica,sans-serif;font-size:13px;line-height:20px;color:#27304d;" valign="top">{when}</td></tr>
+<tr><td style="padding:4px 0 0 0;font-family:Arial,Helvetica,sans-serif;font-size:13px;line-height:20px;color:#5b6480;width:90px;" valign="top">Sent by</td><td style="padding:4px 0 0 0;font-family:Arial,Helvetica,sans-serif;font-size:13px;line-height:20px;color:#27304d;" valign="top">{sender}</td></tr>
+</table>
+</td></tr>
+<tr><td bgcolor="#f5f7fb" style="background-color:#f5f7fb;padding:16px 32px 18px 32px;font-family:Arial,Helvetica,sans-serif;font-size:12px;line-height:18px;color:#6a7390;border-top:1px solid #e3e7f0;">
+{because} To change or stop these emails, open AEMU, then Settings, then Notifications.
+</td></tr>
+</table>
+</td></tr>
+</table>
+</body>
+</html>"##,
+        title = escape(title),
+        peek = peek,
+        strong = strong,
+        soft = soft,
+        label = label,
+        lines = lines,
+        button = button,
+        when = escape(&when),
+        sender = escape(&sender),
+        because = because
+    )
+}
+
+async fn email(dest: &Value, secret: Option<String>, trigger: &str, title: &str, body: &str) -> Result<(), String> {
+    use lettre::message::header::ContentType;
+    use lettre::message::{Attachment, Mailbox, MultiPart, SinglePart};
     use lettre::transport::smtp::authentication::Credentials;
     use lettre::{AsyncSmtpTransport, AsyncTransport, Message, Tokio1Executor};
     let host = text(dest, "host");
@@ -42,7 +155,10 @@ async fn email(dest: &Value, secret: Option<String>, title: &str, body: &str) ->
     if count == 0 {
         return Err("Enter at least one address to send to".into());
     }
-    let message = message.body(body.to_string()).map_err(|error| error.to_string())?;
+    let plain = format!("{body}\n\nSent by AEMU. To change or stop these emails, open AEMU, then Settings, then Notifications.");
+    let picture = Attachment::new_inline("aemu-banner".to_string()).body(BANNER.to_vec(), ContentType::parse("image/jpeg").map_err(|error| error.to_string())?);
+    let styled = MultiPart::related().singlepart(SinglePart::html(email_html(dest, trigger, title, body))).singlepart(picture);
+    let message = message.multipart(MultiPart::alternative().singlepart(SinglePart::plain(plain)).multipart(styled)).map_err(|error| error.to_string())?;
     let port = dest["port"].as_u64().or_else(|| text(dest, "port").parse().ok()).unwrap_or(587) as u16;
     let mut builder = match text(dest, "security") {
         "tls" => AsyncSmtpTransport::<Tokio1Executor>::relay(host).map_err(|error| error.to_string())?,
@@ -58,11 +174,11 @@ async fn email(dest: &Value, secret: Option<String>, title: &str, body: &str) ->
     builder.build().send(message).await.map(|_| ()).map_err(|error| error.to_string())
 }
 
-pub async fn send(http: &reqwest::Client, dest: &Value, secret: Option<String>, extra: Option<String>, title: &str, body: &str) -> Result<(), String> {
+pub async fn send(http: &reqwest::Client, dest: &Value, secret: Option<String>, extra: Option<String>, trigger: &str, title: &str, body: &str) -> Result<(), String> {
     let both = format!("{title}\n{body}");
     let need = |what: &str| secret.clone().filter(|value| !value.trim().is_empty()).ok_or_else(|| format!("Enter the {what} first"));
     match text(dest, "type") {
-        "email" => email(dest, secret, title, body).await,
+        "email" => email(dest, secret, trigger, title, body).await,
         "slack" => post(http, http.post(web(&need("webhook address")?)?).json(&json!({ "text": format!("*{title}*\n{body}") }))).await,
         "discord" => {
             let content: String = format!("**{title}**\n{body}").chars().take(1900).collect();
@@ -182,6 +298,10 @@ impl Core {
     }
 
     pub(crate) async fn notify_to(&self, id: &str, title: &str, body: &str) -> Result<(), String> {
+        self.notify_as(id, "", title, body).await
+    }
+
+    pub(crate) async fn notify_as(&self, id: &str, trigger: &str, title: &str, body: &str) -> Result<(), String> {
         let Some(dest) = self.db.get("notify", id) else { return Err("That notification was removed".into()) };
         if text(&dest, "type") == "desktop" {
             return match self.notice.get() {
@@ -194,12 +314,12 @@ impl Core {
         }
         let secret = self.store.load(&format!("notify.{id}"));
         let extra = self.store.load(&format!("notify.{id}.extra"));
-        send(&self.http, &dest, secret, extra, title, body).await
+        send(&self.http, &dest, secret, extra, trigger, title, body).await
     }
 
     pub(crate) async fn notify_test(&self, body: &Value) -> Res {
         let id = text(body, "id");
-        match self.notify_to(id, "AEMU test", "This is a test notification from AEMU.").await {
+        match self.notify_as(id, "test", "AEMU test", "This is a test notification from AEMU. If you can read this, notifications to this address are working.").await {
             Ok(()) => Ok(json!({ "sent": true })),
             Err(error) => Err(fail(error)),
         }
@@ -211,9 +331,9 @@ impl Core {
             if dest["enabled"] != true || dest["triggers"][trigger] != true {
                 continue;
             }
-            let (me, id, title, body) = (me.clone(), text(&dest, "id").to_string(), title.to_string(), body.to_string());
+            let (me, id, kind, title, body) = (me.clone(), text(&dest, "id").to_string(), trigger.to_string(), title.to_string(), body.to_string());
             tokio::spawn(async move {
-                if let Err(error) = me.notify_to(&id, &title, &body).await {
+                if let Err(error) = me.notify_as(&id, &kind, &title, &body).await {
                     me.db.add_history(chrono::Utc::now().timestamp_millis(), "", "", false, &json!({ "kind": "notify", "text": format!("A notification could not be sent: {error}") }));
                 }
             });

@@ -34,8 +34,9 @@ const OPS: [&str; 26] = [
     "state", "loginDevice", "devicePoll", "logout", "taskList", "taskSave", "taskDelete", "taskCopy", "taskRun", "taskStop", "savedList", "notifyList", "notifySave",
     "notifyDelete", "notifyTest", "historyList", "statsList", "settingsGet", "settingsSet", "deviceList", "deviceRevoke", "deviceForget", "jobStart", "jobStatus", "jobStop", "about",
 ];
-const OWN_OPS: [&str; 10] = ["monitor", "cacheInfo", "cacheClear", "deviceInvite", "deviceRevokeTag", "secretSet", "blockClear", "relaySet", "repoList", "repoClone"];
-const OWNER_ONLY: [&str; 6] = ["deviceInvite", "deviceRevoke", "deviceRevokeTag", "secretSet", "blockClear", "relaySet"];
+const OWN_OPS: [&str; 12] = ["monitor", "cacheInfo", "cacheClear", "deviceInvite", "deviceRevokeTag", "secretSet", "blockClear", "relaySet", "repoList", "repoClone", "turnPass", "turnSet"];
+const OWNER_ONLY: [&str; 7] = ["deviceInvite", "deviceRevoke", "deviceRevokeTag", "secretSet", "blockClear", "relaySet", "turnSet"];
+const PASS_MINUTES: u64 = 45;
 const GIT_OPS: [&str; 24] = [
     "gitStatus", "gitDiff", "gitHistory", "gitCommitDiff", "gitCommit", "gitUndo", "gitPush", "gitPull", "gitFetch", "gitCheckout", "gitUnstash", "gitBranchNew", "gitBranchRename",
     "gitBranchDelete", "gitMerge", "gitCompare", "gitDiscard", "gitAbort", "gitRevert", "gitBranchAt", "gitTag", "gitCheckoutCommit", "gitCherryPick", "gitReset",
@@ -90,6 +91,7 @@ struct Runner {
     relay_recent: Mutex<HashMap<IpAddr, (Instant, u32)>>,
     stun_port: u16,
     stun_host: String,
+    video: Option<relay::Video>,
 }
 
 type Shared = State<Arc<Runner>>;
@@ -485,7 +487,7 @@ async fn relay_run(runner: Arc<Runner>, mut socket: WebSocket, ip: IpAddr, extra
                 relay::refuse(socket, "This device is not paired with the runner").await
             }
         },
-        Some(relay::Hello::Guest { room }) => runner.relay.guest(socket, room, extra).await,
+        Some(relay::Hello::Guest { room, .. }) => runner.relay.guest(socket, room, extra).await,
     }
 }
 
@@ -559,6 +561,10 @@ async fn api(State(runner): Shared, headers: HeaderMap, Path(name): Path<String>
                         "moved": runner.relay.moved.load(std::sync::atomic::Ordering::Relaxed),
                         "stun": runner.stun_port
                     },
+                    "video": match &runner.video {
+                        Some(video) => json!({ "ready": true, "on": video.running(), "host": video.host, "port": video.port, "low": video.low, "high": video.high }),
+                        None => json!({ "ready": false, "on": false }),
+                    },
                     "now": now
                 }),
             )
@@ -586,6 +592,31 @@ async fn api(State(runner): Shared, headers: HeaderMap, Path(name): Path<String>
                 runner.relay.drop_all();
             }
             println!("The relay was turned {} from AEMU.", if on { "on" } else { "off" });
+            answer(StatusCode::OK, json!({ "on": on }))
+        }
+        "turnPass" => {
+            let Some(video) = &runner.video else {
+                return refuse(StatusCode::CONFLICT, "This runner has no video relay set up");
+            };
+            match video.pass(PASS_MINUTES) {
+                Some(found) => answer(StatusCode::OK, found),
+                None => refuse(StatusCode::CONFLICT, "This runner's video relay is turned off"),
+            }
+        }
+        "turnSet" => {
+            let Some(video) = &runner.video else {
+                return refuse(StatusCode::CONFLICT, "This runner has no video relay set up. Set AEMU_TURN_HOST on the runner to an address that points straight at the server, open its UDP ports, and restart it.");
+            };
+            let on = given["on"] == true;
+            if on {
+                if let Err(error) = video.start().await {
+                    return refuse(StatusCode::CONFLICT, &error);
+                }
+            } else {
+                video.stop();
+            }
+            let _ = runner.core.db.set_setting("videoOn", &json!(on));
+            println!("The video relay was turned {} from AEMU.", if on { "on" } else { "off" });
             answer(StatusCode::OK, json!({ "on": on }))
         }
         "repoList" => {
@@ -763,6 +794,27 @@ async fn main() {
     let code = if preset.len() >= 8 { preset } else { random_hex(4).to_uppercase() };
     let by_secret = secret.is_some();
     let stun_port: u16 = std::env::var("AEMU_STUN_PORT").ok().and_then(|given| given.trim().parse().ok()).unwrap_or(3478);
+    let turn_host = std::env::var("AEMU_TURN_HOST").unwrap_or_default().trim().to_string();
+    let turn_port: u16 = std::env::var("AEMU_TURN_PORT").ok().and_then(|given| given.trim().parse().ok()).unwrap_or(3479);
+    let (turn_low, turn_high) = std::env::var("AEMU_TURN_PORTS")
+        .ok()
+        .and_then(|given| {
+            let (low, high) = given.trim().split_once('-')?;
+            let (low, high) = (low.trim().parse::<u16>().ok()?, high.trim().parse::<u16>().ok()?);
+            (low >= 1024 && high >= low).then_some((low, high))
+        })
+        .unwrap_or((49160, 49200));
+    let video = (!turn_host.is_empty()).then(|| relay::Video::new(turn_host.clone(), turn_port, turn_low, turn_high));
+    let mut video_said = "not set up (set AEMU_TURN_HOST to use it)".to_string();
+    if let Some(found) = &video {
+        video_said = format!("set up at {turn_host}, UDP port {turn_port} and ports {turn_low} to {turn_high}, turned off (turn it on in AEMU's Monitor)");
+        if core.db.setting("videoOn") == Some(json!(true)) {
+            match found.start().await {
+                Ok(()) => video_said = format!("on at {turn_host}, UDP port {turn_port} and ports {turn_low} to {turn_high}"),
+                Err(error) => video_said = format!("could not start: {error}"),
+            }
+        }
+    }
     if stun_port != 0 {
         tokio::spawn(relay::stun(stun_port));
     }
@@ -794,6 +846,7 @@ async fn main() {
         relay_recent: Mutex::new(HashMap::new()),
         stun_port,
         stun_host: std::env::var("AEMU_STUN_HOST").unwrap_or_default().trim().to_string(),
+        video,
     });
     let runner_relay_on = runner.relay_on.load(std::sync::atomic::Ordering::Relaxed);
     let hops_now = runner.hops.load(std::sync::atomic::Ordering::Relaxed);
@@ -824,6 +877,7 @@ async fn main() {
         println!("WARNING: pairing limits are OFF (AEMU_PAIR_LIMITS=off). Wrong tries are not limited and no address is blocked. Use this for testing only.");
     }
     println!("{hops_said}");
+    println!("Video relay: {video_said}.");
     println!("Relay: {}. Direct-connection checks: {}.", if runner_relay_on { "on" } else { "off (turn it on in AEMU's Monitor)" }, if stun_port == 0 { "off".to_string() } else { format!("UDP port {stun_port}") });
     if by_secret {
         println!("Pairing: with this runner's secret. In AEMU open Settings, Runners, click +, and enter this runner's address and the secret.");

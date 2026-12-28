@@ -69,7 +69,7 @@ This listens on port 4790 of the machine. Put it behind HTTPS before pairing ove
 
 ## Monitor
 
-Click **Monitor** on a runner in AEMU. It opens a window that shows what is running now, the runner's Scheduled Tasks, recent runs and paired devices. From it you can stop what is running, turn tasks on and off, run or remove them, revoke devices, clear the cache, refresh the secret and turn the relay on or off. Making and editing tasks stays in the Schedule tab.
+Click **Monitor** on a runner in AEMU. It opens a window that shows what is running now, the runner's Scheduled Tasks, recent runs and paired devices. From it you can stop what is running, turn tasks on and off, run or remove them, revoke devices, clear the cache, refresh the secret, and turn the relay and the video relay on or off. Making and editing tasks stays in the Schedule tab.
 
 - **Clear the cache** deletes the runner's own copies of your repositories. Nothing on GitHub is touched. It is refused while something is running.
 - **Refresh the secret** gives the runner a new secret straight away, with no restart. Paired devices stay paired. The runner remembers the new one itself; if you later change `AEMU_SECRET_HASH` in its settings, that value takes over.
@@ -88,6 +88,24 @@ Every runner is also a relay for AEMU's remote control. When a phone cannot reac
 - On Coolify, add `3478:3478/udp` under **Ports Mappings**. With plain Docker it is already in `docker-compose.yml`.
 - If the runner's domain goes through a proxy such as Cloudflare, UDP does not pass through it. Set `AEMU_STUN_HOST` to a name or address that points straight at the server.
 - If you skip this, nothing breaks. Phones fall back to other checks, and then to the relay.
+
+## Video relay for live screens
+
+A live screen normally connects the viewer straight to GitHub's machine. On some networks, mobile data above all, that fails. The runner can carry the video instead. It is off until you set it up and switch it on, because video uses this server's data.
+
+**Set it up**
+
+1. Set `AEMU_TURN_HOST` to a name or address that points straight at this server. It must not go through a proxy such as Cloudflare, because video uses UDP and proxies do not pass it.
+2. Open these UDP ports to the server: `3479`, and `49160` to `49200`. On Coolify add `3479:3479/udp` and `49160-49200:49160-49200/udp` under **Ports Mappings**. With plain Docker they are already in `docker-compose.yml`.
+3. Restart the runner, then in AEMU open **Settings**, **Runners**, **Monitor** and click **Turn the video relay on**.
+
+**How it behaves**
+
+- **Only your paired devices can use it.** A device asks the runner for a pass that lasts 45 minutes. Without a valid pass the relay refuses.
+- **It is only used when needed.** AEMU still tries a direct connection first and uses the relay when that fails.
+- **One port per stream.** The port range sets how many live screens can pass through at once: 41 with the default range.
+- **Turning it off** refuses new streams at once and makes every pass already handed out worthless. Streams already passing through end within about 10 minutes.
+- **There is no speed cap on video**, so the limit on how much data it can use is the number of ports. Narrow `AEMU_TURN_PORTS` if you want fewer streams at once.
 
 ## Repositories on the runner
 
@@ -113,6 +131,9 @@ If `AEMU_SECRET_HASH` is not set, the runner prints a pairing code in its log wh
 | `AEMU_PAIR_WRONG_TRIES` | Wrong tries before an address is blocked (default 10). Raise it while testing |
 | `AEMU_STUN_PORT` | UDP port for direct-connection checks (default 3478; 0 turns them off) |
 | `AEMU_STUN_HOST` | Name or address phones are told to use for those checks. Needed when the domain goes through a proxy such as Cloudflare |
+| `AEMU_TURN_HOST` | Makes the video relay available: a name or address that points straight at this server, not through a proxy |
+| `AEMU_TURN_PORT` | UDP port the video relay listens on (default 3479) |
+| `AEMU_TURN_PORTS` | UDP port range it hands out for video, as `low-high` (default `49160-49200`) |
 | `AEMU_RELAY_KB_PER_SECOND` | Speed cap for each relayed link, each way (default 2048) |
 | `AEMU_PROXIES` | How many proxies sit in front of the runner, so limits count the real visitor. Leave it unset: the runner measures it on start by calling its own public address, and the log says what it found. Set it only to fix the number by hand |
 | `AEMU_PUBLIC_URL` | The runner's public address, used for that measuring. On Coolify it is found automatically |
