@@ -284,7 +284,7 @@ async fn pair(State(runner): Shared, ConnectInfo(peer): ConnectInfo<SocketAddr>,
             return refuse(StatusCode::FORBIDDEN, "This runner has no secret set. Add AEMU_SECRET_HASH to its settings and restart it, or pair with the code from its log.");
         };
         if same(&hash, &secret.to_lowercase()) {
-            return refuse(StatusCode::FORBIDDEN, "The runner was given the secret itself where the hash belongs. In the runner's settings, AEMU_SECRET_HASH must hold the hash: the line AEMU shows under \"The hash\" when you click Generate. Click Generate again, put the new hash on the runner, restart it, then pair.");
+            return refuse(StatusCode::FORBIDDEN, "That is this runner's hash, not its secret. The hash belongs on the runner and is already there. In AEMU, enter the secret that was shown together with that hash. If you no longer have that secret, click Generate in AEMU for a new secret and hash, put the new hash on the runner, and restart it.");
         }
         if !same(&hash, &sha_hex(&secret)) {
             return miss(&runner, ip, "That secret is not right. If you are sure of it, check that AEMU_SECRET_HASH on the runner holds the hash that was generated together with this secret.");

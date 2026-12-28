@@ -53,6 +53,12 @@ impl Core {
         match name {
             "runnerList" => Ok(Value::Array(self.db.list("runner"))),
             "runnerPair" => self.runner_pair(body).await,
+            "runnerAddress" => Ok(json!({ "url": clean_address(text(body, "url"))? })),
+            "runnerProbe" => {
+                let address = clean_address(text(body, "url"))?;
+                let about = self.runner_probe(&address).await?;
+                Ok(json!({ "url": address, "about": about }))
+            }
             "runnerDelete" => {
                 let id = text(body, "id").to_string();
                 let _ = self.runner_call(&id, "deviceForget", json!({})).await;
@@ -81,7 +87,16 @@ impl Core {
             "runnerSend" => self.runner_send(body).await,
             "runnerSecret" => {
                 let secret = random_hex(32);
+                self.store.save("runner.pending.secret", Some(&secret));
                 Ok(json!({ "hash": sha_hex(&secret), "secret": secret }))
+            }
+            "runnerSecretPending" => Ok(match self.store.load("runner.pending.secret") {
+                Some(secret) => json!({ "hash": sha_hex(&secret), "secret": secret }),
+                None => json!({}),
+            }),
+            "runnerSecretDrop" => {
+                self.store.save("runner.pending.secret", None);
+                Ok(json!({}))
             }
             "runnerSecretShow" => {
                 let id = text(body, "id");
@@ -104,6 +119,22 @@ impl Core {
         }
     }
 
+    async fn runner_probe(&self, address: &str) -> Res {
+        let response = self
+            .http
+            .get(format!("{address}/health"))
+            .timeout(std::time::Duration::from_secs(20))
+            .send()
+            .await
+            .map_err(|error| fail(format!("Could not reach the runner at {address}: {}", error.without_url())))?;
+        let status = response.status();
+        let about: Value = response.json().await.map_err(|_| fail(format!("{address} answered ({}), but not like an AEMU runner. Check the address, and that the runner is the thing answering there.", status.as_u16())))?;
+        if about["app"] != "aemu-runner" {
+            return Err(fail(format!("{address} answered, but it is not an AEMU runner")));
+        }
+        Ok(about)
+    }
+
     async fn runner_pair(&self, body: &Value) -> Res {
         let address = clean_address(text(body, "url"))?;
         let how = text(body, "how");
@@ -115,25 +146,20 @@ impl Core {
                 _ => "Enter the pairing code the runner printed when it started",
             }));
         }
+        if how == "secret" {
+            if let Some(kept) = self.store.load("runner.pending.secret") {
+                if sha_hex(&kept) == entered.to_lowercase() {
+                    return Err(fail("That is the hash, which belongs on the runner. Here you enter the secret. AEMU still has the secret that goes with that hash: it is shown just below, click Use this secret."));
+                }
+            }
+        }
         let field = match how {
             "secret" => "secret",
             "key" => "key",
             _ => "code",
         };
         let wait = std::time::Duration::from_secs(20);
-        let about: Value = self
-            .http
-            .get(format!("{address}/health"))
-            .timeout(wait)
-            .send()
-            .await
-            .map_err(|error| fail(format!("Could not reach the runner: {}", error.without_url())))?
-            .json()
-            .await
-            .map_err(|_| fail("That address did not answer like an AEMU runner"))?;
-        if about["app"] != "aemu-runner" {
-            return Err(fail("That address is not an AEMU runner"));
-        }
+        let about = self.runner_probe(&address).await?;
         let host = std::env::var("COMPUTERNAME").or_else(|_| std::env::var("HOSTNAME")).unwrap_or_else(|_| "computer".into());
         let response = self
             .http
@@ -160,6 +186,9 @@ impl Core {
         self.db.put("runner", id, &doc)?;
         self.store.save(&format!("runner.{id}"), Some(token));
         self.store.save(&format!("runner.{id}.secret"), if how == "secret" { Some(entered.as_str()) } else { None });
+        if how == "secret" && self.store.load("runner.pending.secret").as_deref() == Some(entered.as_str()) {
+            self.store.save("runner.pending.secret", None);
+        }
         Ok(doc)
     }
 
