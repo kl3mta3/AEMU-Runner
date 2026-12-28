@@ -1,0 +1,1880 @@
+use base64::Engine;
+use rand::RngCore;
+use reqwest::Method;
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
+use std::collections::HashMap;
+use std::path::PathBuf;
+use std::sync::{Mutex, OnceLock};
+use std::time::{SystemTime, UNIX_EPOCH};
+use tokio::io::AsyncWriteExt;
+
+const API: &str = "https://api.github.com";
+const TOKEN_URL: &str = "https://github.com/login/oauth/access_token";
+const DEVICE_URL: &str = "https://github.com/login/device/code";
+pub(crate) const SESSION_WORKFLOW: &str = "aemu-session.yml";
+const SESSION_YAML: &str = include_str!("../../workflows/aemu-session.yml");
+const STREAM_PY: &str = include_str!("../../workflows/aemu_stream.py");
+const OAUTH_CLIENT: &str = "Ov23liryR5afmEMtFbMF";
+const OAUTH_SECRET: &str = "";
+const OAUTH_SCOPE: &str = "repo workflow read:org user";
+const PRICE_URL: &str = "https://docs.github.com/api/article/body?pathname=/en/billing/reference/actions-runner-pricing";
+const PRICE_AGE_MS: u64 = 24 * 60 * 60 * 1000;
+const BASE_PRICES: [(&str, f64); 6] = [
+    ("actions_linux_slim", 0.002),
+    ("actions_linux", 0.006),
+    ("actions_linux_arm", 0.005),
+    ("actions_windows", 0.010),
+    ("actions_windows_arm", 0.010),
+    ("actions_macos", 0.062),
+];
+const WAIT_MS: u64 = 15 * 60 * 1000;
+pub const PORTS: [u16; 5] = [4780, 4781, 4782, 4783, 4784];
+
+#[derive(Debug, Serialize)]
+pub struct Fail {
+    pub status: u16,
+    pub message: String,
+}
+
+pub type Res<T = Value> = Result<T, Fail>;
+
+pub(crate) fn fail(message: impl Into<String>) -> Fail {
+    Fail { status: 400, message: message.into() }
+}
+
+fn signed_out() -> Fail {
+    Fail { status: 401, message: "Not signed in".into() }
+}
+
+impl From<reqwest::Error> for Fail {
+    fn from(error: reqwest::Error) -> Fail {
+        Fail { status: 502, message: format!("Could not reach GitHub: {}", error.without_url()) }
+    }
+}
+
+impl From<std::io::Error> for Fail {
+    fn from(error: std::io::Error) -> Fail {
+        Fail { status: 500, message: error.to_string() }
+    }
+}
+
+pub enum Page {
+    Html(u16, String),
+    Redirect(String),
+}
+
+pub enum Store {
+    Keyring,
+    Memory(Mutex<HashMap<String, String>>),
+    Vault(Mutex<()>),
+}
+
+fn vault_key() -> Option<[u8; 32]> {
+    if let Ok(given) = std::env::var("AEMU_VAULT_KEY") {
+        let given = given.trim();
+        if given.len() == 64 && given.chars().all(|c| c.is_ascii_hexdigit()) {
+            let mut key = [0u8; 32];
+            for (index, slot) in key.iter_mut().enumerate() {
+                *slot = u8::from_str_radix(&given[index * 2..index * 2 + 2], 16).ok()?;
+            }
+            return Some(key);
+        }
+    }
+    let file = home().join(".aemu").join("vault.key");
+    if let Ok(found) = std::fs::read(&file) {
+        if found.len() == 32 {
+            let mut key = [0u8; 32];
+            key.copy_from_slice(&found);
+            return Some(key);
+        }
+    }
+    let mut key = [0u8; 32];
+    rand::thread_rng().fill_bytes(&mut key);
+    let _ = std::fs::create_dir_all(home().join(".aemu"));
+    std::fs::write(&file, key).ok()?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o600));
+    }
+    Some(key)
+}
+
+fn vault_read() -> HashMap<String, String> {
+    std::fs::read_to_string(home().join(".aemu").join("vault.json"))
+        .ok()
+        .and_then(|text| serde_json::from_str(&text).ok())
+        .unwrap_or_default()
+}
+
+fn vault_load(name: &str) -> Option<String> {
+    use aes_gcm::aead::{Aead, KeyInit};
+    let packed = vault_read().get(name).cloned()?;
+    let bytes = base64::engine::general_purpose::STANDARD.decode(packed).ok()?;
+    if bytes.len() < 13 {
+        return None;
+    }
+    let key = vault_key()?;
+    let cipher = aes_gcm::Aes256Gcm::new_from_slice(&key).ok()?;
+    let plain = cipher.decrypt(aes_gcm::Nonce::from_slice(&bytes[..12]), &bytes[12..]).ok()?;
+    String::from_utf8(plain).ok()
+}
+
+fn vault_save(name: &str, value: Option<&str>) {
+    use aes_gcm::aead::{Aead, KeyInit};
+    let mut all = vault_read();
+    match value {
+        Some(text) => {
+            let Some(key) = vault_key() else { return };
+            let Ok(cipher) = aes_gcm::Aes256Gcm::new_from_slice(&key) else { return };
+            let mut nonce = [0u8; 12];
+            rand::thread_rng().fill_bytes(&mut nonce);
+            let Ok(sealed) = cipher.encrypt(aes_gcm::Nonce::from_slice(&nonce), text.as_bytes()) else { return };
+            let mut bytes = nonce.to_vec();
+            bytes.extend(sealed);
+            all.insert(name.to_string(), base64::engine::general_purpose::STANDARD.encode(bytes));
+        }
+        None => {
+            all.remove(name);
+        }
+    }
+    let file = home().join(".aemu").join("vault.json");
+    let _ = std::fs::create_dir_all(home().join(".aemu"));
+    let _ = std::fs::write(&file, serde_json::to_string(&all).unwrap_or_default());
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o600));
+    }
+}
+
+impl Store {
+    pub fn memory() -> Store {
+        Store::Memory(Mutex::new(HashMap::new()))
+    }
+
+    pub fn desktop() -> Store {
+        if crate::dialogs::keychain_works() {
+            Store::Keyring
+        } else {
+            Store::Vault(Mutex::new(()))
+        }
+    }
+
+    pub(crate) fn kind(&self) -> &'static str {
+        match self {
+            Store::Keyring => "keychain",
+            Store::Memory(_) => "memory",
+            Store::Vault(_) => "file",
+        }
+    }
+
+    pub(crate) fn saves(&self) -> bool {
+        !matches!(self, Store::Memory(_))
+    }
+
+    pub(crate) fn load(&self, name: &str) -> Option<String> {
+        match self {
+            Store::Vault(guard) => {
+                let _held = guard.lock().unwrap();
+                vault_load(name)
+            }
+            Store::Keyring => crate::dialogs::keychain_load(name),
+            Store::Memory(map) => map.lock().unwrap().get(name).cloned(),
+        }
+    }
+
+    pub(crate) fn save(&self, name: &str, value: Option<&str>) {
+        match self {
+            Store::Vault(guard) => {
+                let _held = guard.lock().unwrap();
+                vault_save(name, value)
+            }
+            Store::Keyring => crate::dialogs::keychain_save(name, value),
+            Store::Memory(map) => {
+                let mut map = map.lock().unwrap();
+                match value {
+                    Some(text) => map.insert(name.to_string(), text.to_string()),
+                    None => map.remove(name),
+                };
+            }
+        }
+    }
+}
+
+#[derive(Default, Clone, Serialize, Deserialize)]
+struct AppInfo {
+    #[serde(default)]
+    id: u64,
+    #[serde(default)]
+    slug: String,
+    #[serde(default)]
+    name: String,
+    #[serde(default)]
+    owner: Option<String>,
+}
+
+#[derive(Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct Config {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    client_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    app: Option<AppInfo>,
+    #[serde(default, skip_serializing_if = "HashMap::is_empty")]
+    clones: HashMap<String, String>,
+}
+
+#[derive(PartialEq)]
+enum Kind {
+    Setup,
+    Auth,
+    Web,
+}
+
+struct Pending {
+    kind: Kind,
+    state: Option<String>,
+    org: String,
+    expires: u64,
+}
+
+struct Device {
+    code: String,
+    user_code: String,
+    verify_url: String,
+    client: String,
+    interval: u64,
+    next: u64,
+    expires: u64,
+    error: Option<String>,
+}
+
+#[derive(Default)]
+struct Session {
+    device: Option<Device>,
+    refresh_client: Option<String>,
+    token: Option<String>,
+    refresh: Option<String>,
+    expires: u64,
+    user: Option<Value>,
+    secret: Option<String>,
+    config: Config,
+    pending: Option<Pending>,
+    resumed: bool,
+    prices: Option<Value>,
+    open: HashMap<String, bool>,
+}
+
+pub type Notice = Box<dyn Fn(&str, &str) + Send + Sync>;
+
+pub struct Core {
+    pub dev: bool,
+    pub key: String,
+    pub(crate) http: reqwest::Client,
+    pub(crate) store: Store,
+    session: Mutex<Session>,
+    renewing: tokio::sync::Mutex<()>,
+    base: OnceLock<String>,
+    pub(crate) db: crate::db::Db,
+    pub(crate) me: OnceLock<std::sync::Weak<Core>>,
+    pub(crate) notice: OnceLock<Notice>,
+    pub(crate) busy: Mutex<std::collections::HashSet<String>>,
+    pub(crate) jobs: Mutex<HashMap<String, Value>>,
+    pub(crate) runner: std::sync::atomic::AtomicBool,
+}
+
+pub(crate) fn now() -> u64 {
+    SystemTime::now().duration_since(UNIX_EPOCH).map(|time| time.as_millis() as u64).unwrap_or(0)
+}
+
+pub(crate) fn random_hex(bytes: usize) -> String {
+    let mut buffer = vec![0u8; bytes];
+    rand::thread_rng().fill_bytes(&mut buffer);
+    buffer.iter().map(|byte| format!("{byte:02x}")).collect()
+}
+
+pub(crate) fn word(text: &str) -> bool {
+    !text.is_empty() && text.chars().all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '.' || c == '-')
+}
+
+fn code_ok(text: &str) -> bool {
+    !text.is_empty() && text.chars().all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
+}
+
+fn workflow_file(text: &str) -> bool {
+    word(text) && (text.ends_with(".yml") || text.ends_with(".yaml"))
+}
+
+pub(crate) fn sha_hex(given: &str) -> String {
+    use sha2::Digest;
+    sha2::Sha256::digest(given.as_bytes()).iter().map(|byte| format!("{byte:02x}")).collect()
+}
+
+pub(crate) fn text<'a>(body: &'a Value, key: &str) -> &'a str {
+    body.get(key).and_then(Value::as_str).unwrap_or("").trim()
+}
+
+pub(crate) fn need_repo(body: &Value) -> Res<String> {
+    let repo = text(body, "repo");
+    let mut parts = repo.split('/');
+    match (parts.next(), parts.next(), parts.next()) {
+        (Some(owner), Some(name), None) if word(owner) && word(name) => Ok(repo.to_string()),
+        _ => Err(fail("Pick a repository first")),
+    }
+}
+
+pub(crate) fn need_id(body: &Value) -> Res<u64> {
+    body.get("id")
+        .and_then(|value| value.as_u64().or_else(|| value.as_str().and_then(|text| text.parse().ok())))
+        .filter(|id| *id > 0)
+        .ok_or_else(|| fail("Bad id"))
+}
+
+fn http_client() -> reqwest::Client {
+    let mut builder = reqwest::Client::builder().user_agent("aemu");
+    if let Ok(file) = std::env::var("AEMU_EXTRA_CA") {
+        if let Ok(pem) = std::fs::read(file.trim()) {
+            for found in reqwest::Certificate::from_pem_bundle(&pem).unwrap_or_default() {
+                builder = builder.add_root_certificate(found);
+            }
+        }
+    }
+    builder.build().expect("could not build the HTTP client")
+}
+
+pub(crate) fn home() -> PathBuf {
+    match std::env::var("AEMU_HOME") {
+        Ok(given) if !given.trim().is_empty() => PathBuf::from(given),
+        _ => dirs::home_dir().unwrap_or_else(|| PathBuf::from(".")),
+    }
+}
+
+pub(crate) fn branch_ok(name: &str) -> bool {
+    !name.is_empty() && !name.contains("..") && name.chars().all(|c| c.is_ascii_alphanumeric() || "_.-/".contains(c))
+}
+
+pub(crate) fn notepad_plus() -> Option<PathBuf> {
+    if !cfg!(target_os = "windows") {
+        return None;
+    }
+    ["ProgramFiles", "ProgramFiles(x86)"]
+        .iter()
+        .filter_map(|name| std::env::var(name).ok())
+        .map(|root| PathBuf::from(root).join("Notepad++").join("notepad++.exe"))
+        .find(|path| path.exists())
+}
+
+pub(crate) fn session_yaml() -> String {
+    let script: String = STREAM_PY
+        .replace("\r\n", "\n")
+        .lines()
+        .map(|line| if line.trim().is_empty() { "\n".to_string() } else { format!("    {line}\n") })
+        .collect();
+    SESSION_YAML.replace("\r\n", "\n").replace("__AEMU_STREAM_PY__\n", &script)
+}
+
+fn price_file() -> PathBuf {
+    home().join(".aemu").join("prices.json")
+}
+
+fn read_prices(page: &str) -> Option<Value> {
+    let mut rates = serde_json::Map::new();
+    for line in page.lines() {
+        let cells: Vec<&str> = line.split('|').map(str::trim).collect();
+        if cells.len() < 4 {
+            continue;
+        }
+        let sku = cells[2].trim_matches('`');
+        let Some(rate) = cells[3].strip_prefix('$').and_then(|amount| amount.parse::<f64>().ok()) else { continue };
+        if BASE_PRICES.iter().any(|(name, _)| *name == sku) && rate > 0.0 && rate < 10.0 {
+            rates.insert(sku.to_string(), json!(rate));
+        }
+    }
+    rates.contains_key("actions_linux").then(|| Value::Object(rates))
+}
+
+fn config_file() -> PathBuf {
+    home().join(".aemu").join("config.json")
+}
+
+fn adopt_old_config() {
+    let new = config_file();
+    let old = home().join(".iemu").join("config.json");
+    if new.exists() || !old.exists() {
+        return;
+    }
+    if let Some(dir) = new.parent() {
+        let _ = std::fs::create_dir_all(dir);
+    }
+    if std::fs::copy(&old, &new).is_ok() {
+        let _ = std::fs::remove_file(&old);
+        let _ = std::fs::remove_dir(home().join(".iemu"));
+    }
+}
+
+fn downloads_dir() -> PathBuf {
+    dirs::download_dir().unwrap_or_else(|| home().join("Downloads")).join("AEMU")
+}
+
+pub fn esc(text: &str) -> String {
+    text.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;").replace('"', "&quot;").replace('\'', "&#39;")
+}
+
+pub fn page(title: &str, body: &str) -> String {
+    format!(
+        "<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\"><title>{title}</title><style>body{{font:16px \"Segoe UI\",system-ui,sans-serif;background:#0e1014;color:#e6e9ef;display:grid;place-items:center;height:100vh;margin:0}}main{{max-width:460px;padding:24px;text-align:center}}p{{color:#8b93a3}}button{{font:inherit;padding:10px 18px;border-radius:7px;border:0;background:#4f8cff;color:#fff;cursor:pointer}}</style></head><body><main><h1>{title}</h1>{body}</main></body></html>",
+        title = esc(title),
+        body = body
+    )
+}
+
+fn expired_page() -> Page {
+    Page::Html(400, page("This link has expired", "<p>Go back to AEMU and start again.</p>"))
+}
+
+fn scalar(value: &serde_yaml::Value) -> String {
+    match value {
+        serde_yaml::Value::String(text) => text.clone(),
+        serde_yaml::Value::Bool(flag) => flag.to_string(),
+        serde_yaml::Value::Number(number) => number.to_string(),
+        _ => String::new(),
+    }
+}
+
+fn dispatch_inputs(source: &str) -> (bool, Vec<Value>) {
+    let none = (false, Vec::new());
+    let Ok(doc) = serde_yaml::from_str::<serde_yaml::Value>(source) else { return none };
+    let Some(top) = doc.as_mapping() else { return none };
+    let Some(on) = top.iter().find(|(key, _)| key.as_str() == Some("on") || key.as_bool() == Some(true)).map(|(_, value)| value) else {
+        return none;
+    };
+    match on {
+        serde_yaml::Value::String(name) => (name == "workflow_dispatch", Vec::new()),
+        serde_yaml::Value::Sequence(items) => (items.iter().any(|item| item.as_str() == Some("workflow_dispatch")), Vec::new()),
+        serde_yaml::Value::Mapping(events) => {
+            let Some(dispatch) = events.get("workflow_dispatch") else { return none };
+            let mut inputs = Vec::new();
+            if let Some(specs) = dispatch.get("inputs").and_then(|value| value.as_mapping()) {
+                for (name, spec) in specs {
+                    let field = |key: &str| spec.get(key).map(scalar).unwrap_or_default();
+                    let options: Vec<String> = spec
+                        .get("options")
+                        .and_then(|value| value.as_sequence())
+                        .map(|items| items.iter().map(scalar).collect())
+                        .unwrap_or_default();
+                    let kind = field("type");
+                    inputs.push(json!({
+                        "name": scalar(name),
+                        "description": field("description"),
+                        "type": if kind.is_empty() { "string".to_string() } else { kind },
+                        "default": field("default"),
+                        "required": spec.get("required").and_then(|value| value.as_bool()).unwrap_or(false),
+                        "options": options
+                    }));
+                }
+            }
+            (true, inputs)
+        }
+        _ => none,
+    }
+}
+
+fn slim_run(run: &Value) -> Value {
+    json!({
+        "id": run["id"],
+        "name": if run["display_title"].is_string() { run["display_title"].clone() } else { run["name"].clone() },
+        "workflow": run["name"],
+        "status": run["status"],
+        "conclusion": run["conclusion"],
+        "branch": run["head_branch"],
+        "event": run["event"],
+        "created": run["created_at"],
+        "updated": run["updated_at"],
+        "url": run["html_url"]
+    })
+}
+
+fn slim_artifact(artifact: &Value) -> Value {
+    json!({
+        "id": artifact["id"],
+        "name": artifact["name"],
+        "size": artifact["size_in_bytes"],
+        "expired": artifact["expired"],
+        "created": artifact["created_at"],
+        "runId": artifact["workflow_run"]["id"]
+    })
+}
+
+fn slim_repo(repo: &Value) -> Value {
+    json!({
+        "full": repo["full_name"],
+        "owner": repo["owner"]["login"],
+        "name": repo["name"],
+        "private": repo["private"],
+        "pushed": repo["pushed_at"],
+        "canPush": repo["permissions"]["push"].as_bool().unwrap_or(false)
+    })
+}
+
+pub(crate) fn items(value: &Value, key: &str) -> Vec<Value> {
+    value.get(key).and_then(Value::as_array).cloned().unwrap_or_default()
+}
+
+impl Core {
+    pub fn new(store: Store, dev: bool) -> Core {
+        if store.saves() {
+            adopt_old_config();
+        }
+        let config = std::fs::read_to_string(config_file())
+            .ok()
+            .and_then(|text| serde_json::from_str::<Config>(&text).ok())
+            .unwrap_or_default();
+        let secret = store.load("secret");
+        let db = if store.saves() { crate::db::Db::open(Some(&home().join(".aemu").join("aemu.db"))) } else { crate::db::Db::open(None) };
+        Core {
+            db,
+            me: OnceLock::new(),
+            notice: OnceLock::new(),
+            busy: Mutex::new(std::collections::HashSet::new()),
+            jobs: Mutex::new(HashMap::new()),
+            runner: std::sync::atomic::AtomicBool::new(false),
+            dev,
+            key: random_hex(24),
+            http: http_client(),
+            store,
+            session: Mutex::new(Session { config, secret, ..Session::default() }),
+            renewing: tokio::sync::Mutex::new(()),
+            base: OnceLock::new(),
+        }
+    }
+
+    pub fn attach(self: &std::sync::Arc<Core>) {
+        let _ = self.me.set(std::sync::Arc::downgrade(self));
+    }
+
+    pub(crate) fn arc(&self) -> Option<std::sync::Arc<Core>> {
+        self.me.get().and_then(|weak| weak.upgrade())
+    }
+
+    #[allow(dead_code)]
+    pub fn set_runner(&self) {
+        self.runner.store(true, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    pub(crate) fn is_runner(&self) -> bool {
+        self.runner.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    pub fn set_notice(&self, notice: Notice) {
+        let _ = self.notice.set(notice);
+    }
+
+    pub(crate) fn signed_in(&self) -> bool {
+        let session = self.session.lock().unwrap();
+        session.token.is_some() && session.user.is_some()
+    }
+
+    pub(crate) fn downloads(&self) -> PathBuf {
+        match self.db.setting("downloadsDir").and_then(|value| value.as_str().map(String::from)) {
+            Some(folder) if !folder.trim().is_empty() => PathBuf::from(folder),
+            _ => downloads_dir(),
+        }
+    }
+
+    pub fn set_base(&self, url: String) {
+        let _ = self.base.set(url);
+    }
+
+    pub fn base(&self) -> &str {
+        self.base.get().map(String::as_str).unwrap_or("")
+    }
+
+    pub fn port(&self) -> u16 {
+        self.base().trim_end_matches('/').rsplit(':').next().and_then(|port| port.parse().ok()).unwrap_or(0)
+    }
+
+    pub(crate) fn save_config(&self) {
+        if matches!(self.store, Store::Memory(_)) {
+            return;
+        }
+        let text = serde_json::to_string_pretty(&self.session.lock().unwrap().config).unwrap_or_default();
+        let file = config_file();
+        if let Some(dir) = file.parent() {
+            let _ = std::fs::create_dir_all(dir);
+        }
+        let _ = std::fs::write(file, text);
+    }
+
+    fn sign_out(&self) {
+        {
+            let mut session = self.session.lock().unwrap();
+            session.token = None;
+            session.refresh = None;
+            session.expires = 0;
+            session.user = None;
+            session.device = None;
+            session.refresh_client = None;
+        }
+        self.store.save("login", None);
+    }
+
+    fn keep_login(&self) {
+        let saved = {
+            let session = self.session.lock().unwrap();
+            let Some(token) = &session.token else { return };
+            json!({ "token": token, "refresh": session.refresh, "expires": session.expires, "client": session.refresh_client }).to_string()
+        };
+        self.store.save("login", Some(&saved));
+    }
+
+    async fn resume(&self) {
+        {
+            let mut session = self.session.lock().unwrap();
+            if session.resumed || session.token.is_some() {
+                return;
+            }
+            session.resumed = true;
+        }
+        let Some(saved) = self.store.load("login").and_then(|text| serde_json::from_str::<Value>(&text).ok()) else { return };
+        let Some(token) = saved["token"].as_str() else { return };
+        self.session.lock().unwrap().refresh_client = saved["client"].as_str().map(String::from);
+        let result = self
+            .set_token(token.to_string(), saved["refresh"].as_str().map(String::from), saved["expires"].as_u64().unwrap_or(0))
+            .await;
+        match result {
+            Ok(()) => self.keep_login(),
+            Err(error) if error.status == 401 => self.sign_out(),
+            Err(_) => self.session.lock().unwrap().resumed = false,
+        }
+    }
+
+    fn live(&self, kind: Kind, state: Option<&str>) -> bool {
+        let session = self.session.lock().unwrap();
+        match &session.pending {
+            Some(pending) if pending.kind == kind && now() < pending.expires => match &pending.state {
+                Some(expected) => state == Some(expected.as_str()),
+                None => true,
+            },
+            _ => false,
+        }
+    }
+
+    async fn set_token(&self, token: String, refresh: Option<String>, expires: u64) -> Res<()> {
+        {
+            let mut session = self.session.lock().unwrap();
+            session.token = Some(token);
+            session.refresh = refresh;
+            session.expires = expires;
+        }
+        match self.gh(Method::GET, "/user", None).await {
+            Ok(user) => {
+                let name = user["login"].as_str().unwrap_or("someone").to_string();
+                self.session.lock().unwrap().user = Some(user);
+                self.keep_login();
+                self.fire("log_on", "AEMU signed in", &format!("AEMU signed in to GitHub as {name}."));
+                Ok(())
+            }
+            Err(error) => {
+                let mut session = self.session.lock().unwrap();
+                session.token = None;
+                session.refresh = None;
+                session.expires = 0;
+                session.user = None;
+                Err(error)
+            }
+        }
+    }
+
+    async fn grant(&self, body: Value) -> Res<()> {
+        let answer: Value = self
+            .http
+            .post(TOKEN_URL)
+            .header("Accept", "application/json")
+            .json(&body)
+            .send()
+            .await?
+            .json()
+            .await
+            .unwrap_or(Value::Null);
+        let Some(token) = answer["access_token"].as_str() else {
+            return Err(Fail {
+                status: 401,
+                message: answer["error_description"].as_str().unwrap_or("GitHub did not accept the sign-in").to_string(),
+            });
+        };
+        let expires = answer["expires_in"].as_u64().map(|seconds| now() + seconds * 1000).unwrap_or(0);
+        self.set_token(token.to_string(), answer["refresh_token"].as_str().map(String::from), expires).await
+    }
+
+    fn renew_due(&self) -> bool {
+        let session = self.session.lock().unwrap();
+        session.refresh.is_some() && session.expires > 0 && now() + 120_000 >= session.expires
+    }
+
+    pub(crate) async fn fresh(&self) -> Res<()> {
+        if !self.renew_due() {
+            return Ok(());
+        }
+        let _guard = self.renewing.lock().await;
+        if !self.renew_due() {
+            return Ok(());
+        }
+        let body = {
+            let session = self.session.lock().unwrap();
+            let mut body = json!({
+                "client_id": session.refresh_client.clone().or_else(|| session.config.client_id.clone()),
+                "grant_type": "refresh_token",
+                "refresh_token": session.refresh
+            });
+            if session.refresh_client.is_none() {
+                if let Some(secret) = &session.secret {
+                    body["client_secret"] = json!(secret);
+                }
+            }
+            body
+        };
+        let answer: Value = self
+            .http
+            .post(TOKEN_URL)
+            .header("Accept", "application/json")
+            .json(&body)
+            .send()
+            .await?
+            .json()
+            .await
+            .unwrap_or(Value::Null);
+        let Some(token) = answer["access_token"].as_str() else {
+            self.sign_out();
+            return Err(Fail { status: 401, message: "Your sign-in expired. Sign in again.".into() });
+        };
+        {
+            let mut session = self.session.lock().unwrap();
+            session.token = Some(token.to_string());
+            session.refresh = answer["refresh_token"].as_str().map(String::from);
+            session.expires = answer["expires_in"].as_u64().map(|seconds| now() + seconds * 1000).unwrap_or(0);
+        }
+        self.keep_login();
+        Ok(())
+    }
+
+    pub(crate) fn token(&self) -> Res<String> {
+        self.session.lock().unwrap().token.clone().ok_or_else(signed_out)
+    }
+
+    pub(crate) async fn gh(&self, method: Method, path: &str, body: Option<Value>) -> Res {
+        self.token()?;
+        self.fresh().await?;
+        let token = self.token()?;
+        let mut request = self
+            .http
+            .request(method, format!("{API}{path}"))
+            .header("Accept", "application/vnd.github+json")
+            .header("X-GitHub-Api-Version", "2022-11-28")
+            .bearer_auth(token);
+        if let Some(body) = body {
+            request = request.json(&body);
+        }
+        let response = request.send().await?;
+        let status = response.status();
+        if status.as_u16() == 204 {
+            return Ok(Value::Null);
+        }
+        let raw = response.text().await?;
+        let data: Value = serde_json::from_str(&raw).unwrap_or(Value::String(raw));
+        if !status.is_success() {
+            let message = data["message"].as_str().map(String::from).unwrap_or_else(|| format!("GitHub answered {}", status.as_u16()));
+            return Err(Fail { status: status.as_u16(), message });
+        }
+        Ok(data)
+    }
+
+    pub async fn call(&self, name: &str, body: Value) -> Res {
+        let result = match name {
+            "state" => {
+                self.resume().await;
+                self.state()
+            }
+            "setupStart" => self.setup_start(&body),
+            "resetApp" => self.reset_app(),
+            "loginStart" => self.login_start(),
+            "loginWeb" => self.login_web(),
+            "minutes" => Ok(self.minutes(&body).await),
+            "prices" => Ok(self.prices().await),
+            "answer" => self.answer(&body).await,
+            "loginToken" => self.login_token(&body).await,
+            "loginDevice" => self.login_device(&body).await,
+            "devicePoll" => self.device_poll().await,
+            "logout" => {
+                self.sign_out();
+                self.session.lock().unwrap().pending = None;
+                Ok(json!({}))
+            }
+            "repos" => self.repos().await,
+            "repo" => self.repo(&body).await,
+            "workflow" => self.workflow(&body).await,
+            "install" => self.install(&body).await,
+            "start" => self.start(&body).await,
+            "runs" => self.runs(&body).await,
+            "cancel" => self.cancel(&body).await,
+            "run" => self.run(&body).await,
+            "download" => self.download(&body).await,
+            "createRepo" => self.create_repo(&body).await,
+            name if name.starts_with("git") => self.git(name, &body).await,
+            name if name.starts_with("runner") => self.remote(name, &body).await,
+            name if crate::schedule::owns(name) => self.extra(name, &body).await,
+            "reveal" => self.reveal(&body),
+            "open" => self.open(&body),
+            _ => Err(Fail { status: 404, message: "Not found".into() }),
+        };
+        if let Err(error) = &result {
+            if error.status == 401 {
+                let still_valid = name != "logout" && self.token().is_ok() && self.gh(Method::GET, "/user", None).await.is_ok();
+                if !still_valid {
+                    self.sign_out();
+                }
+            }
+        }
+        result
+    }
+
+    fn state(&self) -> Res {
+        let session = self.session.lock().unwrap();
+        Ok(json!({
+            "signedIn": session.token.is_some() && session.user.is_some(),
+            "user": session.user.as_ref().map(|user| json!({ "login": user["login"], "name": user["name"], "avatar": user["avatar_url"] })),
+            "appReady": session.config.app.is_some() && session.secret.is_some(),
+            "appName": session.config.app.as_ref().map(|app| app.name.clone()).unwrap_or_default(),
+            "pending": session.pending.as_ref().map(|pending| now() < pending.expires).unwrap_or(false),
+            "web": session.pending.as_ref().map(|pending| pending.kind == Kind::Web && now() < pending.expires).unwrap_or(false),
+            "login": session.device.as_ref().map(|device| json!({ "userCode": device.user_code, "verifyUrl": device.verify_url, "error": device.error })),
+            "downloadsDir": self.downloads().to_string_lossy(),
+            "notepadPlus": notepad_plus().is_some(),
+            "sessionWorkflow": SESSION_WORKFLOW
+        }))
+    }
+
+    fn setup_start(&self, body: &Value) -> Res {
+        let org = text(body, "org");
+        if !org.is_empty() && !word(org) {
+            return Err(fail("That is not a valid organization name"));
+        }
+        let state = random_hex(16);
+        self.session.lock().unwrap().pending =
+            Some(Pending { kind: Kind::Setup, state: Some(state.clone()), org: org.to_string(), expires: now() + WAIT_MS });
+        Ok(json!({ "url": format!("{}setup?state={}", self.base(), state) }))
+    }
+
+    fn reset_app(&self) -> Res {
+        {
+            let mut session = self.session.lock().unwrap();
+            session.config.app = None;
+            session.config.client_id = None;
+            session.secret = None;
+            session.pending = None;
+        }
+        self.save_config();
+        self.store.save("secret", None);
+        Ok(json!({}))
+    }
+
+    fn login_start(&self) -> Res {
+        let mut session = self.session.lock().unwrap();
+        let client = match (&session.config.app, &session.secret, &session.config.client_id) {
+            (Some(_), Some(_), Some(client)) => client.clone(),
+            _ => return Err(fail("Connect GitHub first")),
+        };
+        let state = random_hex(16);
+        session.pending = Some(Pending { kind: Kind::Auth, state: Some(state.clone()), org: String::new(), expires: now() + WAIT_MS });
+        let redirect = urlencoding::encode(&format!("{}auth/callback", self.base())).into_owned();
+        Ok(json!({
+            "url": format!(
+                "https://github.com/login/oauth/authorize?client_id={}&redirect_uri={}&state={}",
+                urlencoding::encode(&client),
+                redirect,
+                state
+            )
+        }))
+    }
+
+    fn login_web(&self) -> Res {
+        let state = random_hex(16);
+        let mut session = self.session.lock().unwrap();
+        session.device = None;
+        session.pending = Some(Pending { kind: Kind::Web, state: Some(state.clone()), org: String::new(), expires: now() + WAIT_MS });
+        Ok(json!({
+            "url": format!(
+                "https://github.com/login/oauth/authorize?client_id={}&redirect_uri={}&scope={}&state={}",
+                OAUTH_CLIENT,
+                urlencoding::encode(&format!("{}callback", self.base())),
+                urlencoding::encode(OAUTH_SCOPE),
+                state
+            )
+        }))
+    }
+
+    async fn prices(&self) -> Value {
+        let known = {
+            let mut session = self.session.lock().unwrap();
+            if session.prices.is_none() && self.store.saves() {
+                session.prices = std::fs::read_to_string(price_file()).ok().and_then(|text| serde_json::from_str(&text).ok());
+            }
+            session.prices.clone()
+        };
+        if let Some(found) = &known {
+            if now() < found["checked"].as_u64().unwrap_or(0) + PRICE_AGE_MS {
+                return found.clone();
+            }
+        }
+        let page = match self.http.get(PRICE_URL).send().await {
+            Ok(response) if response.status().is_success() => response.text().await.unwrap_or_default(),
+            _ => String::new(),
+        };
+        let mut rates: serde_json::Map<String, Value> = BASE_PRICES.iter().map(|(name, rate)| (name.to_string(), json!(rate))).collect();
+        let mut current = false;
+        if let Some(old) = known.as_ref().and_then(|found| found["rates"].as_object()) {
+            rates.extend(old.clone());
+            current = known.as_ref().map(|found| found["current"] == true).unwrap_or(false);
+        }
+        let mut fetched = known.as_ref().and_then(|found| found["fetched"].as_u64()).unwrap_or(0);
+        if let Some(Value::Object(fresh)) = read_prices(&page) {
+            rates.extend(fresh);
+            current = true;
+            fetched = now();
+        }
+        let found = json!({ "rates": rates, "current": current, "fetched": fetched, "checked": now() });
+        self.session.lock().unwrap().prices = Some(found.clone());
+        if self.store.saves() {
+            let file = price_file();
+            if let Some(dir) = file.parent() {
+                let _ = std::fs::create_dir_all(dir);
+            }
+            let _ = std::fs::write(file, found.to_string());
+        }
+        found
+    }
+
+    async fn minutes(&self, body: &Value) -> Value {
+        match self.minutes_for(body).await {
+            Ok(found) => found,
+            Err(error) => json!({ "error": error.message }),
+        }
+    }
+
+    async fn minutes_for(&self, body: &Value) -> Res {
+        let owner = text(body, "owner");
+        let year = body["year"].as_u64().unwrap_or(0);
+        let month = body["month"].as_u64().unwrap_or(0);
+        if !word(owner) || !(2020..=2100).contains(&year) || !(1..=12).contains(&month) {
+            return Err(fail("Pick an account first"));
+        }
+        let me = self.session.lock().unwrap().user.as_ref().and_then(|user| user["login"].as_str().map(String::from)).unwrap_or_default();
+        let mine = owner.eq_ignore_ascii_case(&me);
+        let account = self.gh(Method::GET, if mine { "/user".to_string() } else { format!("/orgs/{owner}") }.as_str(), None).await;
+        let plan = account.ok().and_then(|found| found["plan"]["name"].as_str().map(str::to_lowercase));
+        let included = plan.as_deref().and_then(|name| match name {
+            "free" => Some(12.0),
+            "pro" | "team" | "business" => Some(18.0),
+            "enterprise" => Some(300.0),
+            _ => None,
+        });
+        let path = if mine {
+            format!("/users/{owner}/settings/billing/usage?year={year}&month={month}")
+        } else {
+            format!("/organizations/{owner}/settings/billing/usage?year={year}&month={month}")
+        };
+        let usage = match self.gh(Method::GET, &path, None).await {
+            Ok(found) => found,
+            Err(error) => {
+                let why = match error.status {
+                    403 | 404 if mine => format!("GitHub did not share the usage for this account. Sign out and sign in again so AEMU can ask for it. GitHub said: {} ({})", error.message, error.status),
+                    403 | 404 => format!("GitHub only shares an organization's usage with its owners and billing managers. GitHub said: {} ({})", error.message, error.status),
+                    _ => error.message,
+                };
+                return Ok(json!({ "error": why, "plan": plan }));
+            }
+        };
+        let base = self.prices().await["rates"]["actions_linux"].as_f64().filter(|rate| *rate > 0.0).unwrap_or(0.006);
+        let free: Vec<String> = items(body, "public").iter().filter_map(|name| name.as_str().map(str::to_lowercase)).collect();
+        let rows: Vec<Value> = items(&usage, "usageItems")
+            .into_iter()
+            .filter(|item| {
+                let product = item["product"].as_str().unwrap_or("").to_lowercase();
+                let unit = item["unitType"].as_str().unwrap_or("").to_lowercase();
+                product == "actions" && unit.starts_with("minute")
+            })
+            .collect();
+        let full = |item: &Value| -> String {
+            let name = item["repositoryName"].as_str().unwrap_or("").trim().to_lowercase();
+            if name.is_empty() || name.contains('/') { name } else { format!("{}/{}", owner.to_lowercase(), name) }
+        };
+        let mut asked = 0;
+        for item in &rows {
+            let name = full(item);
+            let short = name.rsplit('/').next().unwrap_or("").to_string();
+            let mut parts = name.split('/');
+            let valid = matches!((parts.next(), parts.next(), parts.next()), (Some(first), Some(second), None) if word(first) && word(second));
+            if !valid || self.session.lock().unwrap().open.contains_key(&name) {
+                continue;
+            }
+            if name.starts_with(&format!("{}/", owner.to_lowercase())) && free.contains(&short) {
+                self.session.lock().unwrap().open.insert(name, true);
+                continue;
+            }
+            if asked >= 60 {
+                continue;
+            }
+            asked += 1;
+            match self.gh(Method::GET, &format!("/repos/{name}"), None).await {
+                Ok(found) => {
+                    let open = found["private"] == false;
+                    self.session.lock().unwrap().open.insert(name, open);
+                }
+                Err(error) if error.status == 404 => {
+                    self.session.lock().unwrap().open.insert(name, false);
+                }
+                Err(_) => {}
+            }
+        }
+        let mut used = 0.0;
+        let mut gross = 0.0;
+        let mut net = 0.0;
+        let mut ignored = 0.0;
+        let mut unnamed = 0.0;
+        for item in &rows {
+            let name = full(item);
+            let minutes = item["quantity"].as_f64().unwrap_or(0.0);
+            net += item["netAmount"].as_f64().unwrap_or(0.0);
+            if self.session.lock().unwrap().open.get(&name).copied().unwrap_or(false) {
+                ignored += minutes;
+                continue;
+            }
+            if name.is_empty() {
+                unnamed += minutes;
+            }
+            used += minutes;
+            gross += item["grossAmount"].as_f64().unwrap_or(0.0);
+        }
+        let left = included.map(|amount| {
+            if net >= 0.005 {
+                -(net / base).round().max(1.0)
+            } else {
+                ((amount - gross).max(0.0) / base).round()
+            }
+        });
+        Ok(json!({
+            "plan": plan,
+            "included": included,
+            "includedMinutes": included.map(|amount| (amount / base).round()),
+            "left": left,
+            "used": used.round(),
+            "ignored": ignored.round(),
+            "unnamed": unnamed.round(),
+            "spent": gross,
+            "charged": net
+        }))
+    }
+
+    async fn login_token(&self, body: &Value) -> Res {
+        let token = text(body, "token");
+        if token.len() < 20 || token.len() > 400 || !code_ok(token) {
+            return Err(fail("That does not look like a GitHub token"));
+        }
+        match self.set_token(token.to_string(), None, 0).await {
+            Ok(()) => Ok(json!({})),
+            Err(error) if error.status == 401 => Err(fail("GitHub rejected that token")),
+            Err(error) => Err(fail(error.message)),
+        }
+    }
+
+    async fn login_device(&self, body: &Value) -> Res {
+        let given = text(body, "clientId");
+        let client = if given.is_empty() { OAUTH_CLIENT } else { given };
+        if !word(client) {
+            return Err(fail("Enter the GitHub App client ID first"));
+        }
+        let answer: Value = self
+            .http
+            .post(DEVICE_URL)
+            .header("Accept", "application/json")
+            .json(&json!({ "client_id": client, "scope": OAUTH_SCOPE }))
+            .send()
+            .await?
+            .json()
+            .await
+            .unwrap_or(Value::Null);
+        let (Some(code), Some(user_code), Some(verify_url)) =
+            (answer["device_code"].as_str(), answer["user_code"].as_str(), answer["verification_uri"].as_str())
+        else {
+            let reason = answer["error_description"].as_str().or(answer["error"].as_str()).unwrap_or("GitHub refused to start the sign-in");
+            return Err(fail(reason));
+        };
+        let interval = answer["interval"].as_u64().unwrap_or(5) * 1000;
+        self.session.lock().unwrap().device = Some(Device {
+            code: code.to_string(),
+            user_code: user_code.to_string(),
+            verify_url: verify_url.to_string(),
+            client: client.to_string(),
+            interval,
+            next: now() + interval,
+            expires: now() + answer["expires_in"].as_u64().unwrap_or(900) * 1000,
+            error: None,
+        });
+        Ok(json!({}))
+    }
+
+    async fn device_poll(&self) -> Res {
+        let (code, client) = {
+            let mut session = self.session.lock().unwrap();
+            let Some(device) = session.device.as_mut() else { return Ok(json!({})) };
+            if device.error.is_some() || now() < device.next {
+                return Ok(json!({}));
+            }
+            if now() > device.expires {
+                device.error = Some("The sign-in code expired".into());
+                return Ok(json!({}));
+            }
+            device.next = now() + device.interval;
+            (device.code.clone(), device.client.clone())
+        };
+        let answer: Value = self
+            .http
+            .post(TOKEN_URL)
+            .header("Accept", "application/json")
+            .json(&json!({ "client_id": client, "device_code": code, "grant_type": "urn:ietf:params:oauth:grant-type:device_code" }))
+            .send()
+            .await?
+            .json()
+            .await
+            .unwrap_or(Value::Null);
+        if let Some(token) = answer["access_token"].as_str() {
+            let expires = answer["expires_in"].as_u64().map(|seconds| now() + seconds * 1000).unwrap_or(0);
+            let result = self.set_token(token.to_string(), answer["refresh_token"].as_str().map(String::from), expires).await;
+            let mut session = self.session.lock().unwrap();
+            match result {
+                Ok(()) => {
+                    session.device = None;
+                    session.refresh_client = Some(client);
+                    drop(session);
+                    self.keep_login();
+                    return Ok(json!({}));
+                }
+                Err(error) => {
+                    if let Some(device) = session.device.as_mut() {
+                        device.error = Some(error.message);
+                    }
+                }
+            }
+            return Ok(json!({}));
+        }
+        let mut session = self.session.lock().unwrap();
+        if let Some(device) = session.device.as_mut() {
+            match answer["error"].as_str() {
+                Some("authorization_pending") | None => {}
+                Some("slow_down") => device.interval += 5000,
+                Some(other) => device.error = Some(answer["error_description"].as_str().unwrap_or(other).to_string()),
+            }
+        }
+        Ok(json!({}))
+    }
+
+    async fn repos(&self) -> Res {
+        let app_mode = self.token()?.starts_with("ghu_");
+        let mut all: Vec<Value> = Vec::new();
+        let mut manage: Option<String> = None;
+        let mut slug: Option<String> = None;
+        let mut connected: Vec<Value> = Vec::new();
+        if app_mode {
+            let found = self.gh(Method::GET, "/user/installations?per_page=100", None).await?;
+            for installation in items(&found, "installations") {
+                connected.push(installation["account"]["login"].clone());
+                if slug.is_none() {
+                    slug = installation["app_slug"].as_str().map(String::from);
+                }
+                let id = installation["id"].as_u64().unwrap_or(0);
+                for number in 1..=5 {
+                    let batch = self
+                        .gh(Method::GET, &format!("/user/installations/{id}/repositories?per_page=100&page={number}"), None)
+                        .await?;
+                    let list = items(&batch, "repositories");
+                    let count = list.len();
+                    all.extend(list);
+                    if count < 100 {
+                        break;
+                    }
+                }
+            }
+        } else {
+            for number in 1..=5 {
+                let batch = self
+                    .gh(
+                        Method::GET,
+                        &format!("/user/repos?per_page=100&page={number}&sort=pushed&affiliation=owner,collaborator,organization_member"),
+                        None,
+                    )
+                    .await?;
+                let list = batch.as_array().cloned().unwrap_or_default();
+                let count = list.len();
+                all.extend(list);
+                if count < 100 {
+                    break;
+                }
+            }
+        }
+        if app_mode {
+            if slug.is_none() {
+                slug = self.session.lock().unwrap().config.app.as_ref().map(|app| app.slug.clone());
+            }
+            manage = slug.as_ref().map(|slug| format!("https://github.com/apps/{slug}/installations/new"));
+        }
+        let orgs: Vec<Value> = match self.gh(Method::GET, "/user/orgs?per_page=100", None).await {
+            Ok(found) => found.as_array().map(|list| list.iter().map(|org| json!({ "login": org["login"], "id": org["id"] })).collect()).unwrap_or_default(),
+            Err(_) => Vec::new(),
+        };
+        Ok(json!({
+            "repos": all.iter().map(slim_repo).collect::<Vec<_>>(),
+            "orgs": orgs,
+            "connected": connected,
+            "manageUrl": manage,
+            "pickUrl": slug.as_ref().map(|slug| format!("https://github.com/apps/{slug}/installations/select_target")),
+            "appMode": app_mode
+        }))
+    }
+
+    async fn create_repo(&self, body: &Value) -> Res {
+        let name = text(body, "name");
+        if !word(name) || name.len() > 100 {
+            return Err(fail("Use only letters, numbers, dots, dashes and underscores in the repository name"));
+        }
+        let owner = text(body, "owner");
+        let me = self.session.lock().unwrap().user.as_ref().and_then(|user| user["login"].as_str().map(String::from)).unwrap_or_default();
+        let path = if owner.is_empty() || owner.eq_ignore_ascii_case(&me) {
+            "/user/repos".to_string()
+        } else if word(owner) {
+            format!("/orgs/{owner}/repos")
+        } else {
+            return Err(fail("Pick an organization first"));
+        };
+        let private = body.get("private").and_then(Value::as_bool).unwrap_or(true);
+        let made = self.gh(Method::POST, &path, Some(json!({ "name": name, "private": private, "auto_init": true }))).await?;
+        Ok(json!({ "repo": slim_repo(&made) }))
+    }
+
+    pub(crate) fn clone_path(&self, repo: &str) -> Option<PathBuf> {
+        let key = repo.to_lowercase();
+        let found = self.session.lock().unwrap().config.clones.get(&key).map(PathBuf::from)?;
+        if found.join(".git").exists() {
+            return Some(found);
+        }
+        self.session.lock().unwrap().config.clones.remove(&key);
+        self.save_config();
+        None
+    }
+
+    pub(crate) fn forget_clones(&self, under: &std::path::Path) {
+        self.session.lock().unwrap().config.clones.retain(|_, path| !std::path::Path::new(path).starts_with(under));
+        self.save_config();
+    }
+
+    pub(crate) fn remember_clone(&self, repo: &str, path: &std::path::Path) {
+        self.session.lock().unwrap().config.clones.insert(repo.to_lowercase(), path.to_string_lossy().to_string());
+        self.save_config();
+    }
+
+    pub(crate) fn git_ctx(&self, path: PathBuf) -> Res<crate::git::Ctx> {
+        let token = self.token()?;
+        let session = self.session.lock().unwrap();
+        let user = session.user.as_ref().ok_or_else(signed_out)?;
+        let login = user["login"].as_str().unwrap_or("user").to_string();
+        let name = user["name"].as_str().filter(|name| !name.is_empty()).unwrap_or(&login).to_string();
+        let email = format!("{}+{}@users.noreply.github.com", user["id"].as_u64().unwrap_or(0), login);
+        Ok(crate::git::Ctx { path, token, name, email, git: crate::git::find_git() })
+    }
+
+    pub(crate) async fn git(&self, name: &str, body: &Value) -> Res {
+        self.fresh().await?;
+        match name {
+            "gitLocate" => return self.git_locate(body).await,
+            "gitClone" => return self.git_clone(body).await,
+            _ => {}
+        }
+        let repo = need_repo(body)?;
+        let found = self.clone_path(&repo);
+        match name {
+            "gitForget" => {
+                self.session.lock().unwrap().config.clones.remove(&repo.to_lowercase());
+                self.save_config();
+                return Ok(json!({}));
+            }
+            "gitStatus" if found.is_none() => {
+                return Ok(json!({ "local": false, "hasGit": crate::git::find_git().is_some(), "canGit": crate::git::can_use_git() }));
+            }
+            _ => {}
+        }
+        let path = found.ok_or_else(|| fail("This repository is not on this PC yet"))?;
+        if name == "gitOpen" {
+            return self.git_open(&repo, &path, body);
+        }
+        let ctx = self.git_ctx(path)?;
+        let op = name.to_string();
+        let given = body.clone();
+        let result = tokio::task::spawn_blocking(move || crate::git::run(&op, &ctx, &given)).await.map_err(|_| fail("That did not finish"))?;
+        let said = match name {
+            "gitPush" => Some("Push"),
+            "gitPull" => Some("Pull"),
+            "gitMerge" => Some("Merge"),
+            "gitCommit" => Some("Commit"),
+            "gitRevert" => Some("Revert"),
+            "gitCherryPick" => Some("Cherry-pick"),
+            _ => None,
+        };
+        if let Some(what) = said {
+            match &result {
+                Ok(found) if found["result"] == "conflicts" => self.fire("repo_error", "Repository conflict", &format!("{what} in {repo} hit conflicts.")),
+                Ok(_) => self.fire("repo_success", "Repository updated", &format!("{what} in {repo} worked.")),
+                Err(error) => self.fire("repo_error", "Repository error", &format!("{what} in {repo} failed: {}", error.message)),
+            }
+        }
+        result
+    }
+
+    async fn git_locate(&self, body: &Value) -> Res {
+        let given = text(body, "path");
+        let picked = if self.dev && !given.is_empty() {
+            PathBuf::from(given)
+        } else {
+            match crate::dialogs::pick_folder("Choose the repository folder").await {
+                Some(folder) => folder,
+                None => return Ok(json!({ "picked": false })),
+            }
+        };
+        let (dir, full) = tokio::task::spawn_blocking(move || crate::git::locate(&picked)).await.map_err(|_| fail("Could not read that folder"))??;
+        self.remember_clone(&full, &dir);
+        Ok(json!({ "picked": true, "repo": full, "path": dir.to_string_lossy() }))
+    }
+
+    async fn git_clone(&self, body: &Value) -> Res {
+        let repo = need_repo(body)?;
+        if self.clone_path(&repo).is_some() {
+            return Err(fail("This repository is already on this PC"));
+        }
+        let Some(parent) = crate::dialogs::pick_folder("Choose where to put the repository folder").await else {
+            return Ok(json!({ "picked": false }));
+        };
+        let folder = repo.rsplit('/').next().unwrap_or("repository").to_string();
+        let dest = parent.join(&folder);
+        let taken = std::fs::read_dir(&dest).map(|mut entries| entries.next().is_some()).unwrap_or(false);
+        if taken {
+            return Err(fail(format!("{} already exists and is not empty", dest.display())));
+        }
+        let ctx = self.git_ctx(dest.clone())?;
+        let url = format!("https://github.com/{repo}.git");
+        tokio::task::spawn_blocking(move || crate::git::clone(&ctx, &url)).await.map_err(|_| fail("The clone did not finish"))??;
+        self.remember_clone(&repo, &dest);
+        Ok(json!({ "picked": true, "path": dest.to_string_lossy() }))
+    }
+
+    fn git_open(&self, repo: &str, path: &std::path::Path, body: &Value) -> Res {
+        let spawn = |program: &str, args: &[&str]| std::process::Command::new(program).args(args).current_dir(path).spawn().is_ok();
+        let folder = path.to_string_lossy().to_string();
+        match text(body, "what") {
+            "github" => {
+                let branch = text(body, "branch");
+                let url = if branch_ok(branch) { format!("https://github.com/{repo}/tree/{branch}") } else { format!("https://github.com/{repo}") };
+                open::that(url).map_err(|error| fail(error.to_string()))?;
+            }
+            "folder" => open::that(path).map_err(|error| fail(error.to_string()))?,
+            "editor" => {
+                let opened = if cfg!(target_os = "windows") { spawn("cmd", &["/C", "code", "."]) } else { spawn("code", &["."]) };
+                if !opened {
+                    return Err(fail("Could not start Visual Studio Code. Is the \"code\" command installed?"));
+                }
+            }
+            "file" | "reveal" | "npp" | "ignore" | "ignoreExt" => {
+                let given = text(body, "file");
+                let relative = std::path::Path::new(given);
+                if given.is_empty() || !relative.components().all(|part| matches!(part, std::path::Component::Normal(_))) {
+                    return Err(fail("That is not a file in this repository"));
+                }
+                let full = path.join(relative);
+                match text(body, "what") {
+                    "file" => {
+                        let editor = self.db.setting("editor").and_then(|value| value.as_str().map(String::from)).unwrap_or_default();
+                        let started = match editor.as_str() {
+                            "" | "default" => open::that(&full).is_ok(),
+                            "npp" => notepad_plus().map(|program| std::process::Command::new(program).arg(&full).spawn().is_ok()).unwrap_or(false),
+                            "code" => {
+                                let target = full.to_string_lossy().to_string();
+                                if cfg!(target_os = "windows") { spawn("cmd", &["/C", "code", &target]) } else { spawn("code", &[&target]) }
+                            }
+                            custom => std::process::Command::new(custom).arg(&full).spawn().is_ok(),
+                        };
+                        if !started && open::that(&full).is_err() {
+                            return Err(fail("Could not open the file in your editor"));
+                        }
+                    }
+                    "reveal" => {
+                        let target = full.to_string_lossy().to_string();
+                        let shown = if cfg!(target_os = "windows") {
+                            std::process::Command::new("explorer").arg(format!("/select,{target}")).spawn().is_ok()
+                        } else if cfg!(target_os = "macos") {
+                            spawn("open", &["-R", &target])
+                        } else {
+                            open::that(full.parent().unwrap_or(path)).is_ok()
+                        };
+                        if !shown {
+                            return Err(fail("Could not open the folder"));
+                        }
+                    }
+                    "npp" => {
+                        let Some(program) = notepad_plus() else { return Err(fail("Notepad++ is not installed")) };
+                        std::process::Command::new(program).arg(&full).spawn().map_err(|error| fail(error.to_string()))?;
+                    }
+                    _ => {
+                        let file = path.join(".gitignore");
+                        let before = std::fs::read_to_string(&file).unwrap_or_default();
+                        let ending = relative.extension().map(|found| found.to_string_lossy().to_string()).unwrap_or_default();
+                        if text(body, "what") == "ignoreExt" && ending.is_empty() {
+                            return Err(fail("That file has no ending to ignore"));
+                        }
+                        let line = if text(body, "what") == "ignoreExt" { format!("*.{ending}") } else { format!("/{}", given.replace('\\', "/")) };
+                        if !before.lines().any(|each| each.trim() == line) {
+                            let gap = if before.is_empty() || before.ends_with('\n') { "" } else { "\n" };
+                            std::fs::write(&file, format!("{before}{gap}{line}\n"))?;
+                        }
+                    }
+                }
+            }
+            "terminal" => {
+                let opened = if cfg!(target_os = "windows") {
+                    spawn("wt", &["-d", &folder]) || spawn("cmd", &["/C", "start", "cmd"])
+                } else if cfg!(target_os = "macos") {
+                    spawn("open", &["-a", "Terminal", &folder])
+                } else {
+                    spawn("x-terminal-emulator", &[]) || spawn("gnome-terminal", &[]) || spawn("konsole", &[])
+                };
+                if !opened {
+                    return Err(fail("Could not open a terminal"));
+                }
+            }
+            _ => return Err(fail("Not found")),
+        }
+        Ok(json!({}))
+    }
+
+
+    pub(crate) async fn repo(&self, body: &Value) -> Res {
+        let repo = need_repo(body)?;
+        let info_path = format!("/repos/{repo}");
+        let workflows_path = format!("/repos/{repo}/actions/workflows?per_page=100");
+        let branches_path = format!("/repos/{repo}/branches?per_page=100");
+        let (info, workflows, branches) = tokio::join!(
+            self.gh(Method::GET, &info_path, None),
+            self.gh(Method::GET, &workflows_path, None),
+            self.gh(Method::GET, &branches_path, None)
+        );
+        let (info, workflows, branches) = (info?, workflows?, branches?);
+        let list: Vec<Value> = items(&workflows, "workflows")
+            .iter()
+            .filter(|workflow| workflow["state"] == "active")
+            .filter_map(|workflow| {
+                let file = workflow["path"].as_str()?.strip_prefix(".github/workflows/")?;
+                Some(json!({ "id": workflow["id"], "name": workflow["name"], "file": file }))
+            })
+            .collect();
+        let mut installed = list.iter().any(|workflow| workflow["file"] == SESSION_WORKFLOW);
+        let mut outdated = false;
+        if installed {
+            if let Ok(found) = self.gh(Method::GET, &format!("/repos/{repo}/contents/.github/workflows/{SESSION_WORKFLOW}"), None).await {
+                let packed: String = found["content"].as_str().unwrap_or("").chars().filter(|c| !c.is_whitespace()).collect();
+                let bytes = base64::engine::general_purpose::STANDARD.decode(packed).unwrap_or_default();
+                if String::from_utf8_lossy(&bytes).replace("\r\n", "\n") != session_yaml() {
+                    installed = false;
+                    outdated = true;
+                }
+            }
+        }
+        Ok(json!({
+            "defaultBranch": info["default_branch"],
+            "private": info["private"],
+            "canPush": info["permissions"]["push"].as_bool().unwrap_or(false),
+            "url": info["html_url"],
+            "workflows": list,
+            "branches": branches.as_array().map(|list| list.iter().map(|branch| branch["name"].clone()).collect::<Vec<_>>()).unwrap_or_default(),
+            "sessionInstalled": installed,
+            "sessionOutdated": outdated
+        }))
+    }
+
+    async fn workflow(&self, body: &Value) -> Res {
+        let repo = need_repo(body)?;
+        let file = text(body, "file");
+        if !workflow_file(file) {
+            return Err(fail("Pick a workflow first"));
+        }
+        let branch = text(body, "ref");
+        let query = if branch.is_empty() { String::new() } else { format!("?ref={}", urlencoding::encode(branch)) };
+        let found = self.gh(Method::GET, &format!("/repos/{repo}/contents/.github/workflows/{file}{query}"), None).await?;
+        let packed: String = found["content"].as_str().unwrap_or("").chars().filter(|c| !c.is_whitespace()).collect();
+        let bytes = base64::engine::general_purpose::STANDARD.decode(packed).unwrap_or_default();
+        let (startable, inputs) = dispatch_inputs(&String::from_utf8_lossy(&bytes));
+        Ok(json!({ "startable": startable, "inputs": inputs }))
+    }
+
+    pub(crate) async fn install(&self, body: &Value) -> Res {
+        let repo = need_repo(body)?;
+        let named = text(body, "name");
+        let file = if named.is_empty() { SESSION_WORKFLOW } else { named };
+        if !workflow_file(file) {
+            return Err(fail("A workflow file must end in .yml or .yaml"));
+        }
+        let content = match body.get("content").and_then(Value::as_str) {
+            Some(given) if !given.is_empty() => given.to_string(),
+            _ => session_yaml(),
+        };
+        let info = self.gh(Method::GET, &format!("/repos/{repo}"), None).await?;
+        let branch = info["default_branch"].as_str().unwrap_or("main").to_string();
+        let target = format!("/repos/{repo}/contents/.github/workflows/{file}");
+        let existing = match self.gh(Method::GET, &format!("{target}?ref={}", urlencoding::encode(&branch)), None).await {
+            Ok(found) => found["sha"].as_str().map(String::from),
+            Err(error) if error.status == 404 => None,
+            Err(error) => return Err(error),
+        };
+        let mut payload = json!({
+            "message": format!("{} {file}", if existing.is_some() { "Update" } else { "Add" }),
+            "content": base64::engine::general_purpose::STANDARD.encode(content.replace("\r\n", "\n")),
+            "branch": branch
+        });
+        if let Some(sha) = &existing {
+            payload["sha"] = json!(sha);
+        }
+        self.gh(Method::PUT, &target, Some(payload)).await?;
+        Ok(json!({ "file": file, "branch": branch, "updated": existing.is_some() }))
+    }
+
+    pub(crate) async fn start(&self, body: &Value) -> Res {
+        let repo = need_repo(body)?;
+        let workflow = text(body, "workflow");
+        if !workflow_file(workflow) {
+            return Err(fail("Pick a workflow first"));
+        }
+        let branch = text(body, "ref");
+        if branch.is_empty() {
+            return Err(fail("Pick a branch first"));
+        }
+        let mut inputs = serde_json::Map::new();
+        if let Some(given) = body.get("inputs").and_then(Value::as_object) {
+            for (name, value) in given {
+                let as_text = match value {
+                    Value::String(text) => text.clone(),
+                    other => other.to_string(),
+                };
+                inputs.insert(name.clone(), Value::String(as_text));
+            }
+        }
+        self.gh(
+            Method::POST,
+            &format!("/repos/{repo}/actions/workflows/{workflow}/dispatches"),
+            Some(json!({ "ref": branch, "inputs": inputs })),
+        )
+        .await?;
+        self.db.count(&repo, "started");
+        if body["tracked"] != true {
+            if let Some(me) = self.arc() {
+                let (repo, workflow, since) = (repo.clone(), workflow.to_string(), chrono::Utc::now());
+                tokio::spawn(async move {
+                    let _ = me.watch_run(&repo, &workflow, since, 360).await;
+                });
+            }
+        }
+        Ok(json!({}))
+    }
+
+    async fn cancel(&self, body: &Value) -> Res {
+        let repo = need_repo(body)?;
+        let id = need_id(body)?;
+        self.gh(Method::POST, &format!("/repos/{repo}/actions/runs/{id}/cancel"), None).await?;
+        Ok(json!({}))
+    }
+
+    async fn runs(&self, body: &Value) -> Res {
+        let repo = need_repo(body)?;
+        let path = match body.get("workflow").and_then(Value::as_u64).filter(|id| *id > 0) {
+            Some(id) => format!("/repos/{repo}/actions/workflows/{id}/runs?per_page=25"),
+            None => format!("/repos/{repo}/actions/runs?per_page=25"),
+        };
+        let builds_path = format!("/repos/{repo}/actions/artifacts?per_page=100");
+        let (data, builds) = tokio::join!(self.gh(Method::GET, &path, None), self.gh(Method::GET, &builds_path, None));
+        let data = data?;
+        let builds: Vec<Value> = builds
+            .map(|found| items(&found, "artifacts"))
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|build| !build["name"].as_str().unwrap_or("").starts_with("aemu-answer-"))
+            .collect();
+        let runs: Vec<Value> = items(&data, "workflow_runs")
+            .iter()
+            .map(|run| {
+                let mut slim = slim_run(run);
+                slim["artifacts"] = Value::Array(builds.iter().filter(|build| build["workflow_run"]["id"] == run["id"]).map(slim_artifact).collect());
+                slim
+            })
+            .collect();
+        Ok(Value::Array(runs))
+    }
+
+    async fn run(&self, body: &Value) -> Res {
+        let repo = need_repo(body)?;
+        let id = need_id(body)?;
+        let jobs_path = format!("/repos/{repo}/actions/runs/{id}/jobs?per_page=50");
+        let artifacts_path = format!("/repos/{repo}/actions/runs/{id}/artifacts?per_page=100");
+        let (jobs, artifacts) = tokio::join!(self.gh(Method::GET, &jobs_path, None), self.gh(Method::GET, &artifacts_path, None));
+        let (jobs, artifacts) = (jobs?, artifacts?);
+        let jobs: Vec<Value> = items(&jobs, "jobs")
+            .iter()
+            .map(|job| {
+                let labels: Vec<String> = items(job, "labels").iter().filter_map(|label| label.as_str().map(String::from)).collect();
+                let steps: Vec<Value> = items(job, "steps")
+                    .iter()
+                    .map(|step| json!({ "name": step["name"], "status": step["status"], "conclusion": step["conclusion"] }))
+                    .collect();
+                json!({
+                    "id": job["id"],
+                    "name": job["name"],
+                    "status": job["status"],
+                    "conclusion": job["conclusion"],
+                    "runner": labels.join(", "),
+                    "steps": steps
+                })
+            })
+            .collect();
+        Ok(json!({ "jobs": jobs, "artifacts": items(&artifacts, "artifacts").iter().filter(|build| !build["name"].as_str().unwrap_or("").starts_with("aemu-answer-")).map(slim_artifact).collect::<Vec<_>>() }))
+    }
+
+    pub(crate) async fn download(&self, body: &Value) -> Res {
+        let repo = need_repo(body)?;
+        let id = need_id(body)?;
+        self.fresh().await?;
+        let token = self.token()?;
+        let mut response = self
+            .http
+            .get(format!("{API}/repos/{repo}/actions/artifacts/{id}/zip"))
+            .header("Accept", "application/vnd.github+json")
+            .bearer_auth(token)
+            .send()
+            .await?;
+        let status = response.status().as_u16();
+        if !response.status().is_success() {
+            return Err(Fail {
+                status: if status == 401 { 401 } else { 400 },
+                message: if status == 410 { "This build has expired on GitHub".into() } else { format!("Download failed ({status})") },
+            });
+        }
+        let mut safe: String = text(body, "name").chars().map(|c| if word(&c.to_string()) { c } else { '_' }).take(80).collect();
+        if safe.is_empty() {
+            safe = "artifact".into();
+        }
+        let dir = self.downloads().join(repo.replace('/', "__"));
+        tokio::fs::create_dir_all(&dir).await?;
+        let file = dir.join(format!("{safe}-{id}.zip"));
+        let mut out = tokio::fs::File::create(&file).await?;
+        let mut size: u64 = 0;
+        while let Some(chunk) = response.chunk().await? {
+            size += chunk.len() as u64;
+            out.write_all(&chunk).await?;
+        }
+        out.flush().await?;
+        Ok(json!({ "file": file.to_string_lossy(), "size": size }))
+    }
+
+    async fn answer(&self, body: &Value) -> Res {
+        let repo = need_repo(body)?;
+        let session = text(body, "session");
+        if session.len() < 8 || session.len() > 40 || !session.chars().all(|c| c.is_ascii_alphanumeric()) {
+            return Err(fail("That is not a live view session"));
+        }
+        let found = self.gh(Method::GET, &format!("/repos/{repo}/actions/artifacts?name=aemu-answer-{session}&per_page=5"), None).await?;
+        let list = items(&found, "artifacts");
+        let Some(id) = list.iter().find_map(|artifact| artifact["id"].as_u64()) else {
+            return Ok(json!({ "ready": false }));
+        };
+        let run = list.iter().find_map(|artifact| artifact["workflow_run"]["id"].as_u64());
+        let token = self.token()?;
+        let response = self
+            .http
+            .get(format!("{API}/repos/{repo}/actions/artifacts/{id}/zip"))
+            .header("Accept", "application/vnd.github+json")
+            .bearer_auth(token)
+            .send()
+            .await?;
+        if !response.status().is_success() {
+            return Ok(json!({ "ready": false }));
+        }
+        let bytes = response.bytes().await?;
+        if bytes.len() > 1_000_000 {
+            return Err(fail("The live view answer is too large"));
+        }
+        let text = tokio::task::spawn_blocking(move || -> Option<String> {
+            use std::io::Read;
+            let mut archive = zip::ZipArchive::new(std::io::Cursor::new(bytes.to_vec())).ok()?;
+            let file = archive.by_name("answer.json").ok()?;
+            let mut text = String::new();
+            file.take(200_000).read_to_string(&mut text).ok()?;
+            Some(text)
+        })
+        .await
+        .ok()
+        .flatten();
+        match text.and_then(|text| serde_json::from_str::<Value>(&text).ok()) {
+            Some(answer) if answer["sdp"].is_string() => Ok(json!({ "ready": true, "answer": answer, "run": run })),
+            _ => Ok(json!({ "ready": true, "failed": true })),
+        }
+    }
+
+    fn reveal(&self, body: &Value) -> Res {
+        let root = self.downloads();
+        std::fs::create_dir_all(&root)?;
+        let given = text(body, "file");
+        let target = if given.is_empty() { root.clone() } else { PathBuf::from(given) };
+        if !target.starts_with(&root) || target.components().any(|part| matches!(part, std::path::Component::ParentDir)) {
+            return Err(fail("Not a downloaded file"));
+        }
+        let is_file = target.is_file();
+        let mut command;
+        if cfg!(target_os = "windows") {
+            command = std::process::Command::new("explorer.exe");
+            if is_file {
+                command.arg(format!("/select,{}", target.display()));
+            } else {
+                command.arg(&root);
+            }
+        } else if cfg!(target_os = "macos") {
+            command = std::process::Command::new("open");
+            if is_file {
+                command.arg("-R");
+            }
+            command.arg(if is_file { &target } else { &root });
+        } else {
+            command = std::process::Command::new("xdg-open");
+            command.arg(if is_file { target.parent().unwrap_or(&root) } else { &root });
+        }
+        let _ = command.spawn();
+        Ok(json!({}))
+    }
+
+    fn open(&self, body: &Value) -> Res {
+        let url = text(body, "url");
+        let local = !self.base().is_empty() && url.starts_with(self.base());
+        if !local && !url.starts_with("https://github.com/") && url != "https://git-scm.com/downloads" {
+            return Err(fail("AEMU only opens GitHub links"));
+        }
+        open::that(url).map_err(|error| fail(error.to_string()))?;
+        Ok(json!({}))
+    }
+
+    pub fn setup_page(&self, state: &str) -> Page {
+        if !self.live(Kind::Setup, Some(state)) {
+            return expired_page();
+        }
+        let org = self.session.lock().unwrap().pending.as_ref().map(|pending| pending.org.clone()).unwrap_or_default();
+        let port = self.port();
+        let mut ports = vec![port];
+        ports.extend(PORTS.iter().copied().filter(|other| *other != port));
+        let manifest = json!({
+            "name": format!("AEMU-Action-Execution-{:06}", rand::thread_rng().next_u32() % 1_000_000),
+            "url": "https://github.com",
+            "description": "Lets the AEMU desktop app start and watch GitHub Actions runs.",
+            "redirect_url": format!("{}setup/created", self.base()),
+            "callback_urls": ports.iter().map(|each| format!("http://127.0.0.1:{each}/auth/callback")).collect::<Vec<_>>(),
+            "public": true,
+            "request_oauth_on_install": true,
+            "default_permissions": { "contents": "write", "actions": "write", "workflows": "write", "metadata": "read" }
+        });
+        let action = if org.is_empty() {
+            "https://github.com/settings/apps/new".to_string()
+        } else {
+            format!("https://github.com/organizations/{}/settings/apps/new", urlencoding::encode(&org))
+        };
+        let form = format!(
+            "<p>Taking you to GitHub to create your private AEMU app.</p><form id=\"go\" method=\"post\" action=\"{}?state={}\"><input type=\"hidden\" name=\"manifest\" value=\"{}\"><button>Continue to GitHub</button></form><script>document.getElementById('go').submit()</script>",
+            esc(&action),
+            esc(state),
+            esc(&manifest.to_string())
+        );
+        Page::Html(200, page("Opening GitHub", &form))
+    }
+
+    pub async fn created_page(&self, state: &str, code: &str) -> Page {
+        if !self.live(Kind::Setup, Some(state)) || !code_ok(code) {
+            return expired_page();
+        }
+        let answer = self
+            .http
+            .post(format!("{API}/app-manifests/{code}/conversions"))
+            .header("Accept", "application/vnd.github+json")
+            .send()
+            .await;
+        let created: Value = match answer {
+            Ok(response) => response.json().await.unwrap_or(Value::Null),
+            Err(_) => Value::Null,
+        };
+        let (Some(client), Some(secret), Some(slug)) =
+            (created["client_id"].as_str(), created["client_secret"].as_str(), created["slug"].as_str())
+        else {
+            let reason = created["message"].as_str().unwrap_or("Go back to AEMU and try again.");
+            return Page::Html(502, page("GitHub did not finish creating the app", &format!("<p>{}</p>", esc(reason))));
+        };
+        {
+            let mut session = self.session.lock().unwrap();
+            session.config.app = Some(AppInfo {
+                id: created["id"].as_u64().unwrap_or(0),
+                slug: slug.to_string(),
+                name: created["name"].as_str().unwrap_or(slug).to_string(),
+                owner: created["owner"]["login"].as_str().map(String::from),
+            });
+            session.config.client_id = Some(client.to_string());
+            session.secret = Some(secret.to_string());
+            session.pending = Some(Pending { kind: Kind::Auth, state: None, org: String::new(), expires: now() + WAIT_MS });
+        }
+        self.save_config();
+        self.store.save("secret", Some(secret));
+        Page::Redirect(format!("https://github.com/apps/{}/installations/new", urlencoding::encode(slug)))
+    }
+
+    pub async fn web_page(&self, state: Option<&str>, code: &str) -> Page {
+        if !self.live(Kind::Web, state) || !code_ok(code) {
+            return expired_page();
+        }
+        let body = json!({
+            "client_id": OAUTH_CLIENT,
+            "client_secret": OAUTH_SECRET,
+            "code": code,
+            "redirect_uri": format!("{}callback", self.base())
+        });
+        match self.grant(body).await {
+            Ok(()) => {
+                self.session.lock().unwrap().pending = None;
+                Page::Html(200, page("You are signed in", "<p>Close this tab and go back to AEMU.</p>"))
+            }
+            Err(error) => Page::Html(400, page("Sign-in did not complete", &format!("<p>{}</p>", esc(&error.message)))),
+        }
+    }
+
+    pub async fn callback_page(&self, state: Option<&str>, code: &str) -> Page {
+        if !self.live(Kind::Auth, state) || !code_ok(code) {
+            return expired_page();
+        }
+        let body = {
+            let session = self.session.lock().unwrap();
+            json!({ "client_id": session.config.client_id, "client_secret": session.secret, "code": code })
+        };
+        match self.grant(body).await {
+            Ok(()) => {
+                self.session.lock().unwrap().pending = None;
+                Page::Html(200, page("You are signed in", "<p>Close this tab and go back to AEMU.</p>"))
+            }
+            Err(error) => Page::Html(400, page("Sign-in did not complete", &format!("<p>{}</p>", esc(&error.message)))),
+        }
+    }
+}

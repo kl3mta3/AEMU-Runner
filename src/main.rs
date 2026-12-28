@@ -1,0 +1,585 @@
+#![allow(dead_code)]
+
+#[path = "../engine/src/core.rs"]
+mod core;
+#[path = "../engine/src/db.rs"]
+mod db;
+#[path = "../engine/src/dialogs.rs"]
+mod dialogs;
+#[path = "../engine/src/git.rs"]
+mod git;
+#[path = "../engine/src/notify.rs"]
+mod notify;
+#[path = "../engine/src/remote.rs"]
+mod remote;
+#[path = "../engine/src/schedule.rs"]
+mod schedule;
+
+use crate::core::{home, random_hex, sha_hex, Core, Store};
+use axum::body::Bytes;
+use axum::extract::{ConnectInfo, Path, State};
+use axum::http::{HeaderMap, StatusCode};
+use axum::response::{IntoResponse, Response};
+use axum::routing::{get, post};
+use axum::Router;
+use serde_json::{json, Value};
+use std::collections::HashMap;
+use std::net::{IpAddr, SocketAddr};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+const OPS: [&str; 26] = [
+    "state", "loginDevice", "devicePoll", "logout", "taskList", "taskSave", "taskDelete", "taskCopy", "taskRun", "taskStop", "savedList", "notifyList", "notifySave",
+    "notifyDelete", "notifyTest", "historyList", "statsList", "settingsGet", "settingsSet", "deviceList", "deviceRevoke", "deviceForget", "jobStart", "jobStatus", "jobStop", "about",
+];
+const OWN_OPS: [&str; 7] = ["monitor", "cacheInfo", "cacheClear", "deviceInvite", "deviceRevokeTag", "secretSet", "blockClear"];
+const OWNER_ONLY: [&str; 5] = ["deviceInvite", "deviceRevoke", "deviceRevokeTag", "secretSet", "blockClear"];
+const MAX_MISSES: u32 = 10;
+const TRIES_A_MINUTE: usize = 5;
+const SHORT_BLOCK: Duration = Duration::from_secs(15 * 60);
+const LONG_BLOCK: Duration = Duration::from_secs(6 * 60 * 60);
+const STRIKE_MEMORY: Duration = Duration::from_secs(24 * 60 * 60);
+const MAX_WATCHED: usize = 20_000;
+const INVITE_MINUTES: i64 = 15;
+
+struct Pairing {
+    code: String,
+    ends: Instant,
+    misses: u32,
+}
+
+struct Invite {
+    key: String,
+    tag: String,
+    name: String,
+    ends: i64,
+}
+
+#[derive(Default)]
+struct Seen {
+    recent: Vec<Instant>,
+    misses: u32,
+    strikes: Vec<Instant>,
+    until: Option<Instant>,
+    long: bool,
+}
+
+struct Runner {
+    core: Arc<Core>,
+    id: String,
+    name: String,
+    pairing: Mutex<Option<Pairing>>,
+    secret: Mutex<Option<String>>,
+    env_hash: String,
+    invites: Mutex<Vec<Invite>>,
+    watch: Mutex<HashMap<IpAddr, Seen>>,
+    hops: usize,
+}
+
+type Shared = State<Arc<Runner>>;
+
+fn answer(status: StatusCode, body: Value) -> Response {
+    (status, [("content-type", "application/json; charset=utf-8"), ("cache-control", "no-store")], body.to_string()).into_response()
+}
+
+fn refuse(status: StatusCode, message: &str) -> Response {
+    answer(status, json!({ "error": message }))
+}
+
+fn secure(headers: &HeaderMap) -> bool {
+    match headers.get("x-forwarded-proto").and_then(|value| value.to_str().ok()) {
+        Some(found) => found.split(',').next().map(str::trim) == Some("https"),
+        None => true,
+    }
+}
+
+fn same(left: &str, right: &str) -> bool {
+    left.len() == right.len() && left.bytes().zip(right.bytes()).fold(0u8, |sum, (a, b)| sum | (a ^ b)) == 0
+}
+
+fn caller(runner: &Runner, headers: &HeaderMap) -> Option<String> {
+    let given = headers.get("authorization")?.to_str().ok()?.strip_prefix("Bearer ")?;
+    let (id, secret) = given.split_once('.')?;
+    if id.is_empty() || !id.chars().all(|c| c.is_ascii_alphanumeric()) {
+        return None;
+    }
+    runner.core.db.get("device", id)?;
+    let kept = runner.core.store.load(&format!("device.{id}"))?;
+    same(&kept, secret).then(|| id.to_string())
+}
+
+fn hash_ok(given: &str) -> bool {
+    given.len() == 64 && given.chars().all(|c| c.is_ascii_hexdigit())
+}
+
+fn plain(given: &Value) -> String {
+    given.as_str().unwrap_or("").chars().filter(|c| c.is_ascii_alphanumeric()).collect::<String>().to_uppercase()
+}
+
+fn now_ms() -> i64 {
+    chrono::Utc::now().timestamp_millis()
+}
+
+fn about(runner: &Runner) -> Value {
+    json!({
+        "app": "aemu-runner",
+        "version": env!("CARGO_PKG_VERSION"),
+        "runner": runner.id,
+        "name": runner.name,
+        "devices": runner.core.db.list("device").len(),
+        "pairing": if runner.secret.lock().unwrap().is_some() { "secret" } else { "code" }
+    })
+}
+
+async fn about_for(runner: &Runner, device: &str, owner: bool) -> Value {
+    let mut found = about(runner);
+    let state = runner.core.call("state", json!({})).await.unwrap_or(Value::Null);
+    found["signedIn"] = state["signedIn"].clone();
+    found["user"] = state["user"].clone();
+    found["login"] = state["login"].clone();
+    found["device"] = json!(device);
+    found["owner"] = json!(owner);
+    found
+}
+
+async fn health(State(runner): Shared) -> Response {
+    answer(StatusCode::OK, about(&runner))
+}
+
+fn nearby(ip: &IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(found) => found.is_loopback() || found.is_private() || found.is_link_local(),
+        IpAddr::V6(found) => found.is_loopback() || (found.segments()[0] & 0xfe00) == 0xfc00 || (found.segments()[0] & 0xffc0) == 0xfe80 || found.to_ipv4_mapped().map(|inner| inner.is_loopback() || inner.is_private()).unwrap_or(false),
+    }
+}
+
+fn client(runner: &Runner, peer: SocketAddr, headers: &HeaderMap) -> IpAddr {
+    let direct = peer.ip();
+    if runner.hops == 0 || !nearby(&direct) {
+        return direct;
+    }
+    let chain: Vec<IpAddr> = headers
+        .get_all("x-forwarded-for")
+        .iter()
+        .filter_map(|value| value.to_str().ok())
+        .flat_map(|value| value.split(','))
+        .filter_map(|part| part.trim().parse::<IpAddr>().ok())
+        .collect();
+    if chain.len() >= runner.hops {
+        chain[chain.len() - runner.hops]
+    } else {
+        chain.first().copied().unwrap_or(direct)
+    }
+}
+
+fn gate(runner: &Runner, ip: IpAddr) -> Option<Response> {
+    let now = Instant::now();
+    let mut watch = runner.watch.lock().unwrap();
+    if watch.len() > MAX_WATCHED {
+        watch.retain(|_, seen| seen.until.map(|until| until > now).unwrap_or(false) || seen.strikes.iter().any(|at| now.duration_since(*at) < STRIKE_MEMORY));
+    }
+    let seen = watch.entry(ip).or_default();
+    if let Some(until) = seen.until {
+        if now < until {
+            let message = if seen.long { "Too many wrong tries from your address. Pairing is blocked for it for 6 hours." } else { "Too many wrong tries from your address. Pairing is blocked for it for 15 minutes." };
+            return Some(refuse(StatusCode::TOO_MANY_REQUESTS, message));
+        }
+        seen.until = None;
+        seen.long = false;
+    }
+    seen.recent.retain(|at| now.duration_since(*at) < Duration::from_secs(60));
+    if seen.recent.len() >= TRIES_A_MINUTE {
+        return Some(refuse(StatusCode::TOO_MANY_REQUESTS, "Too many pairing tries in a minute. Wait a minute and try again."));
+    }
+    seen.recent.push(now);
+    None
+}
+
+fn miss(runner: &Runner, ip: IpAddr, message: &str) -> Response {
+    let now = Instant::now();
+    let mut watch = runner.watch.lock().unwrap();
+    let seen = watch.entry(ip).or_default();
+    seen.misses += 1;
+    if seen.misses >= MAX_MISSES {
+        seen.misses = 0;
+        seen.strikes.retain(|at| now.duration_since(*at) < STRIKE_MEMORY);
+        seen.strikes.push(now);
+        seen.long = seen.strikes.len() >= 2;
+        seen.until = Some(now + if seen.long { LONG_BLOCK } else { SHORT_BLOCK });
+        println!("Pairing is blocked for {ip} for {} after {MAX_MISSES} wrong tries.", if seen.long { "6 hours" } else { "15 minutes" });
+    }
+    refuse(StatusCode::FORBIDDEN, message)
+}
+
+fn blocked(runner: &Runner) -> Vec<Value> {
+    let now = Instant::now();
+    let at = now_ms();
+    runner
+        .watch
+        .lock()
+        .unwrap()
+        .iter()
+        .filter_map(|(ip, seen)| {
+            let until = seen.until.filter(|until| *until > now)?;
+            Some(json!({ "ip": ip.to_string(), "until": at + until.duration_since(now).as_millis() as i64, "long": seen.long }))
+        })
+        .collect()
+}
+
+fn folder_size(folder: &std::path::Path) -> u64 {
+    let Ok(found) = std::fs::read_dir(folder) else { return 0 };
+    found
+        .flatten()
+        .map(|entry| match entry.file_type() {
+            Ok(kind) if kind.is_dir() => folder_size(&entry.path()),
+            Ok(kind) if kind.is_file() => entry.metadata().map(|data| data.len()).unwrap_or(0),
+            _ => 0,
+        })
+        .sum()
+}
+
+fn cache_folder() -> std::path::PathBuf {
+    home().join(".aemu").join("repos")
+}
+
+fn cache_info() -> Value {
+    let folder = cache_folder();
+    let repos = std::fs::read_dir(&folder).map(|found| found.flatten().filter(|entry| entry.path().is_dir()).count()).unwrap_or(0);
+    json!({ "bytes": folder_size(&folder), "repos": repos })
+}
+
+fn working(runner: &Runner) -> bool {
+    let tasks = runner.core.busy.lock().unwrap().iter().any(|id| !id.starts_with("stop:"));
+    let jobs = runner.core.jobs.lock().unwrap().values().any(|job| job["done"] != true);
+    tasks || jobs
+}
+
+async fn pair(State(runner): Shared, ConnectInfo(peer): ConnectInfo<SocketAddr>, headers: HeaderMap, body: Bytes) -> Response {
+    if !secure(&headers) {
+        return refuse(StatusCode::BAD_REQUEST, "Use https:// to reach this runner");
+    }
+    let ip = client(&runner, peer, &headers);
+    if let Some(stop) = gate(&runner, ip) {
+        return stop;
+    }
+    let given: Value = serde_json::from_slice(&body).unwrap_or(Value::Null);
+    let secret = given["secret"].as_str().unwrap_or("").trim().to_string();
+    let key = plain(&given["key"]);
+    let code = plain(&given["code"]);
+    let mut name: String = given["name"].as_str().unwrap_or("AEMU").chars().take(80).collect();
+    let mut tag = String::new();
+    let owner;
+    if !secret.is_empty() {
+        let Some(hash) = runner.secret.lock().unwrap().clone() else {
+            return refuse(StatusCode::FORBIDDEN, "This runner has no secret set. Add AEMU_SECRET_HASH to its settings and restart it, or pair with the code from its log.");
+        };
+        if !same(&hash, &sha_hex(&secret)) {
+            return miss(&runner, ip, "That secret is not right");
+        }
+        owner = true;
+    } else if !key.is_empty() {
+        let now = now_ms();
+        let found = {
+            let mut invites = runner.invites.lock().unwrap();
+            invites.retain(|invite| invite.ends > now);
+            invites.iter().position(|invite| same(&invite.key, &key)).map(|at| invites.remove(at))
+        };
+        let Some(invite) = found else {
+            return miss(&runner, ip, "That device key is not right, or it has expired");
+        };
+        if !invite.name.is_empty() {
+            name = invite.name;
+        }
+        tag = invite.tag;
+        owner = false;
+    } else {
+        let mut pairing = runner.pairing.lock().unwrap();
+        let Some(open) = pairing.as_mut() else {
+            let message = if runner.secret.lock().unwrap().is_some() { "Pair with this runner's secret, or with a device key from an AEMU that is already paired." } else { "This runner is not accepting new devices. Restart it to get a new pairing code." };
+            return refuse(StatusCode::FORBIDDEN, message);
+        };
+        if Instant::now() > open.ends || open.misses >= MAX_MISSES {
+            *pairing = None;
+            return refuse(StatusCode::FORBIDDEN, "The pairing code has expired. Restart the runner to get a new one.");
+        }
+        if code.is_empty() || !same(&open.code, &code) {
+            open.misses += 1;
+            drop(pairing);
+            return miss(&runner, ip, "That pairing code is not right");
+        }
+        *pairing = None;
+        owner = true;
+    }
+    if let Some(seen) = runner.watch.lock().unwrap().get_mut(&ip) {
+        seen.misses = 0;
+    }
+    let id = random_hex(8);
+    let made = random_hex(32);
+    let now = now_ms();
+    if runner.core.db.put("device", &id, &json!({ "id": id, "name": name, "added": now, "last": now, "owner": owner, "tag": tag })).is_err() {
+        return refuse(StatusCode::INTERNAL_SERVER_ERROR, "The runner could not save the pairing");
+    }
+    runner.core.store.save(&format!("device.{id}"), Some(&made));
+    println!("Paired with \"{name}\"{}.", if owner { "" } else { " using a device key" });
+    answer(StatusCode::OK, json!({ "runner": runner.id, "name": runner.name, "token": format!("{id}.{made}"), "owner": owner }))
+}
+
+fn drop_device(runner: &Runner, id: &str) {
+    runner.core.store.save(&format!("device.{id}"), None);
+    let _ = runner.core.db.remove("device", id);
+}
+
+async fn api(State(runner): Shared, headers: HeaderMap, Path(name): Path<String>, body: Bytes) -> Response {
+    if !secure(&headers) {
+        return refuse(StatusCode::BAD_REQUEST, "Use https:// to reach this runner");
+    }
+    let Some(device) = caller(&runner, &headers) else {
+        return refuse(StatusCode::UNAUTHORIZED, "This device is not paired with the runner");
+    };
+    if !OPS.contains(&name.as_str()) && !OWN_OPS.contains(&name.as_str()) {
+        return refuse(StatusCode::NOT_FOUND, "The runner does not do that");
+    }
+    let given: Value = if body.is_empty() { json!({}) } else { serde_json::from_slice(&body).unwrap_or(json!({})) };
+    let mut owner = true;
+    if let Some(mut doc) = runner.core.db.get("device", &device) {
+        owner = doc["owner"] != false;
+        let now = now_ms();
+        if now - doc["last"].as_i64().unwrap_or(0) > 60_000 {
+            doc["last"] = json!(now);
+            let _ = runner.core.db.put("device", &device, &doc);
+        }
+    }
+    if OWNER_ONLY.contains(&name.as_str()) && !owner {
+        return refuse(StatusCode::BAD_REQUEST, "Only an AEMU that paired with this runner's secret can do that");
+    }
+    match name.as_str() {
+        "about" => answer(StatusCode::OK, about_for(&runner, &device, owner).await),
+        "monitor" => {
+            let now = now_ms();
+            let running: Vec<String> = runner.core.busy.lock().unwrap().iter().filter(|id| !id.starts_with("stop:")).cloned().collect();
+            let jobs: Vec<Value> = runner
+                .core
+                .jobs
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|(_, job)| job["done"] != true)
+                .map(|(id, job)| {
+                    let mut shown = job.clone();
+                    shown["job"] = json!(id);
+                    shown
+                })
+                .collect();
+            let invites: Vec<Value> = {
+                let mut invites = runner.invites.lock().unwrap();
+                invites.retain(|invite| invite.ends > now);
+                invites.iter().map(|invite| json!({ "name": invite.name, "tag": invite.tag, "ends": invite.ends })).collect()
+            };
+            answer(
+                StatusCode::OK,
+                json!({
+                    "about": about_for(&runner, &device, owner).await,
+                    "tasks": runner.core.db.list("task"),
+                    "running": running,
+                    "jobs": jobs,
+                    "history": runner.core.db.history("", 30),
+                    "devices": runner.core.db.list("device"),
+                    "invites": invites,
+                    "blocked": blocked(&runner),
+                    "now": now
+                }),
+            )
+        }
+        "blockClear" => {
+            let Ok(ip) = given["ip"].as_str().unwrap_or("").parse::<IpAddr>() else {
+                return refuse(StatusCode::BAD_REQUEST, "Choose an address");
+            };
+            if let Some(seen) = runner.watch.lock().unwrap().get_mut(&ip) {
+                seen.until = None;
+                seen.long = false;
+                seen.misses = 0;
+                seen.recent.clear();
+            }
+            println!("The pairing block for {ip} was lifted from AEMU.");
+            answer(StatusCode::OK, json!({}))
+        }
+        "cacheInfo" => answer(StatusCode::OK, cache_info()),
+        "cacheClear" => {
+            if working(&runner) {
+                return refuse(StatusCode::CONFLICT, "Something is running on the runner. Stop it or wait for it to finish, then clear the cache.");
+            }
+            let folder = cache_folder();
+            let before = folder_size(&folder);
+            if folder.exists() {
+                if let Err(error) = std::fs::remove_dir_all(&folder) {
+                    return refuse(StatusCode::INTERNAL_SERVER_ERROR, &format!("The runner could not clear its cache: {error}"));
+                }
+            }
+            runner.core.forget_clones(&folder);
+            answer(StatusCode::OK, json!({ "freed": before }))
+        }
+        "deviceInvite" => {
+            let label: String = given["name"].as_str().unwrap_or("").trim().chars().take(80).collect();
+            let tag: String = given["tag"].as_str().unwrap_or("").chars().filter(|c| c.is_ascii_alphanumeric()).take(32).collect();
+            if label.is_empty() {
+                return refuse(StatusCode::BAD_REQUEST, "Give the device a name");
+            }
+            let key = random_hex(10).to_uppercase();
+            let ends = now_ms() + INVITE_MINUTES * 60_000;
+            let mut invites = runner.invites.lock().unwrap();
+            invites.retain(|invite| invite.ends > now_ms() && (tag.is_empty() || invite.tag != tag));
+            if invites.len() >= 20 {
+                return refuse(StatusCode::BAD_REQUEST, "Too many device keys are waiting to be used. Wait for some to expire.");
+            }
+            invites.push(Invite { key: key.clone(), tag, name: label, ends });
+            answer(StatusCode::OK, json!({ "key": key, "ends": ends }))
+        }
+        "deviceRevokeTag" => {
+            let tag = given["tag"].as_str().unwrap_or("").to_string();
+            if tag.is_empty() || !tag.chars().all(|c| c.is_ascii_alphanumeric()) {
+                return refuse(StatusCode::BAD_REQUEST, "Choose a device");
+            }
+            runner.invites.lock().unwrap().retain(|invite| invite.tag != tag);
+            let mut removed = 0;
+            for doc in runner.core.db.list("device") {
+                if doc["tag"].as_str() == Some(tag.as_str()) {
+                    drop_device(&runner, doc["id"].as_str().unwrap_or(""));
+                    removed += 1;
+                }
+            }
+            answer(StatusCode::OK, json!({ "removed": removed }))
+        }
+        "secretSet" => {
+            let hash = given["hash"].as_str().unwrap_or("").trim().to_lowercase();
+            if !hash_ok(&hash) {
+                return refuse(StatusCode::BAD_REQUEST, "That is not a secret hash");
+            }
+            if runner.core.db.set_setting("secretHash", &json!(hash)).is_err() || runner.core.db.set_setting("secretEnv", &json!(runner.env_hash)).is_err() {
+                return refuse(StatusCode::INTERNAL_SERVER_ERROR, "The runner could not save the new secret");
+            }
+            *runner.secret.lock().unwrap() = Some(hash);
+            *runner.pairing.lock().unwrap() = None;
+            println!("The runner's secret was changed from AEMU.");
+            answer(StatusCode::OK, json!({}))
+        }
+        "deviceForget" | "deviceRevoke" => {
+            let target = if name == "deviceForget" { device } else { given["id"].as_str().unwrap_or("").to_string() };
+            if target.is_empty() || !target.chars().all(|c| c.is_ascii_alphanumeric()) {
+                return refuse(StatusCode::BAD_REQUEST, "Choose a device");
+            }
+            drop_device(&runner, &target);
+            answer(StatusCode::OK, json!({}))
+        }
+        _ => match runner.core.call(&name, given).await {
+            Ok(found) => answer(StatusCode::OK, found),
+            Err(error) => {
+                let status = if error.status == 401 { 409 } else { error.status };
+                answer(StatusCode::from_u16(status).unwrap_or(StatusCode::BAD_REQUEST), json!({ "error": error.message }))
+            }
+        },
+    }
+}
+
+#[tokio::main]
+async fn main() {
+    if std::env::var("AEMU_HOME").map(|found| found.trim().is_empty()).unwrap_or(true) {
+        if std::path::Path::new("/data").is_dir() {
+            std::env::set_var("AEMU_HOME", "/data");
+        }
+    }
+    if let Ok(extra) = std::env::var("AEMU_EXTRA_CA") {
+        match std::fs::read_to_string(extra.trim()) {
+            Ok(added) => {
+                let system = ["/etc/ssl/certs/ca-certificates.crt", "/etc/pki/tls/certs/ca-bundle.crt", "/etc/ssl/cert.pem"]
+                    .iter()
+                    .find_map(|file| std::fs::read_to_string(file).ok())
+                    .unwrap_or_default();
+                let folder = std::path::PathBuf::from(std::env::var("AEMU_HOME").unwrap_or_else(|_| ".".into())).join(".aemu");
+                let _ = std::fs::create_dir_all(&folder);
+                let bundle = folder.join("ca-bundle.pem");
+                if std::fs::write(&bundle, format!("{system}\n{added}\n")).is_ok() {
+                    std::env::set_var("SSL_CERT_FILE", &bundle);
+                    std::env::set_var("GIT_SSL_CAINFO", &bundle);
+                    std::env::set_var("CURL_CA_BUNDLE", &bundle);
+                    println!("Trusting the extra certificate in {}.", extra.trim());
+                }
+            }
+            Err(error) => eprintln!("The certificate file in AEMU_EXTRA_CA could not be read: {error}"),
+        }
+    }
+    let core = Arc::new(Core::new(Store::desktop(), false));
+    core.attach();
+    core.set_runner();
+    let id = match core.db.setting("runnerId").and_then(|value| value.as_str().map(String::from)) {
+        Some(found) => found,
+        None => {
+            let made = random_hex(8);
+            let _ = core.db.set_setting("runnerId", &json!(made));
+            made
+        }
+    };
+    let name = std::env::var("AEMU_NAME").ok().filter(|given| !given.trim().is_empty()).unwrap_or_else(|| "AEMU runner".to_string());
+    let port: u16 = std::env::var("AEMU_PORT").ok().and_then(|given| given.parse().ok()).unwrap_or(4790);
+    let _ = core.call("state", json!({})).await;
+    if !core.signed_in() {
+        if let Ok(token) = std::env::var("AEMU_GITHUB_TOKEN") {
+            if !token.trim().is_empty() {
+                match core.call("loginToken", json!({ "token": token.trim() })).await {
+                    Ok(_) => println!("Signed in to GitHub with the token from AEMU_GITHUB_TOKEN."),
+                    Err(error) => eprintln!("The token in AEMU_GITHUB_TOKEN was not accepted: {}", error.message),
+                }
+            }
+        }
+    }
+    tokio::spawn(schedule::engine(core.clone()));
+    let given_hash = std::env::var("AEMU_SECRET_HASH").unwrap_or_default().trim().to_lowercase();
+    if !given_hash.is_empty() && !hash_ok(&given_hash) {
+        eprintln!("AEMU_SECRET_HASH is not a secret hash (64 letters and numbers), so it is ignored. Copy the line AEMU shows when you click Generate.");
+    }
+    let env_hash = if hash_ok(&given_hash) { given_hash } else { String::new() };
+    let kept = core.db.setting("secretHash").and_then(|value| value.as_str().map(String::from)).filter(|value| hash_ok(value));
+    let seen = core.db.setting("secretEnv").and_then(|value| value.as_str().map(String::from)).unwrap_or_default();
+    let secret = match kept {
+        Some(found) if seen == env_hash => Some(found),
+        _ => {
+            let _ = core.db.set_setting("secretHash", &Value::Null);
+            (!env_hash.is_empty()).then(|| env_hash.clone())
+        }
+    };
+    let preset: String = std::env::var("AEMU_PAIR_CODE").unwrap_or_default().chars().filter(|c| c.is_ascii_alphanumeric()).collect::<String>().to_uppercase();
+    let code = if preset.len() >= 8 { preset } else { random_hex(4).to_uppercase() };
+    let by_secret = secret.is_some();
+    let runner = Arc::new(Runner {
+        core: core.clone(),
+        id: id.clone(),
+        name: name.clone(),
+        pairing: Mutex::new((!by_secret).then(|| Pairing { code: code.clone(), ends: Instant::now() + Duration::from_secs(30 * 60), misses: 0 })),
+        secret: Mutex::new(secret),
+        env_hash,
+        invites: Mutex::new(Vec::new()),
+        watch: Mutex::new(HashMap::new()),
+        hops: std::env::var("AEMU_PROXIES").ok().and_then(|given| given.trim().parse().ok()).unwrap_or(1),
+    });
+    let app = Router::new().route("/health", get(health)).route("/pair", post(pair)).route("/api/:name", post(api)).with_state(runner);
+    let listener = match tokio::net::TcpListener::bind(("0.0.0.0", port)).await {
+        Ok(found) => found,
+        Err(error) => {
+            eprintln!("The AEMU runner could not listen on port {port}: {error}");
+            std::process::exit(1);
+        }
+    };
+    println!("AEMU runner \"{name}\" ({id}) is listening on port {port}.");
+    println!("Signed in to GitHub: {}.", if core.signed_in() { "yes" } else { "not yet (sign it in from AEMU after pairing)" });
+    println!("Paired devices: {}.", core.db.list("device").len());
+    if by_secret {
+        println!("Pairing: with this runner's secret. In AEMU open Settings, Runners, click +, and enter this runner's address and the secret.");
+        println!("No pairing code is printed while a secret is set.");
+    } else {
+        println!("Pairing code: {}-{} (valid for 30 minutes, one use).", &code[..4], &code[4..]);
+        println!("In AEMU open Settings, Runners, click +, and enter this runner's address and that code.");
+        println!("To pair with a secret instead, set AEMU_SECRET_HASH. AEMU makes the line for you: Settings, Runners, +, Generate.");
+    }
+    if let Err(error) = axum::serve(listener, app.into_make_service_with_connect_info::<SocketAddr>()).await {
+        eprintln!("The AEMU runner stopped: {error}");
+    }
+}

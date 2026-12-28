@@ -1,0 +1,16 @@
+services:
+  aemu-runner:
+    build:
+      context: .
+    image: aemu-runner:latest
+    restart: unless-stopped
+    environment:
+      AEMU_NAME: "${AEMU_NAME:-My AEMU runner}"
+      AEMU_SECRET_HASH: "${AEMU_SECRET_HASH:-}"
+    ports:
+      - "4790:4790"
+    volumes:
+      - aemu-runner-data:/data
+
+volumes:
+  aemu-runner-data:
