@@ -481,6 +481,506 @@ fn dispatch_inputs(source: &str) -> (bool, Vec<Value>) {
     }
 }
 
+const LIVE_INPUT: &str = "aemu";
+const LIVE_PACKED: [&str; 7] = ["session", "offer", "minutes", "fps", "quality", "shots", "record"];
+const LIVE_STEPS: [&str; 4] = ["AEMU live view", "AEMU live view address", "AEMU finish", "AEMU results"];
+const LIVE_KINDS: [&str; 3] = ["desktop", "android", "apple"];
+
+const LIVE_RUN: &str = r#"export AEMU_OUT="$RUNNER_TEMP/aemu" AEMU_ANSWER_DIR="$RUNNER_TEMP/aemu-answer"
+mkdir -p "$AEMU_OUT/screens" "$AEMU_ANSWER_DIR"
+if [ "$RUNNER_OS" = "Linux" ] && [ "$AEMU_KIND" = "desktop" ] && [ -z "${DISPLAY:-}" ]; then
+  if ! command -v Xvfb >/dev/null; then
+    sudo apt-get update
+    sudo apt-get install -y xvfb
+  fi
+  nohup Xvfb :99 -screen 0 1920x1080x24 >/dev/null 2>&1 &
+  export DISPLAY=:99
+  echo "DISPLAY=:99" >> "$GITHUB_ENV"
+  sleep 2
+fi
+printf '%s\n' "$AEMU_STREAM_PY" > "$RUNNER_TEMP/aemu_stream.py"
+cat > "$RUNNER_TEMP/aemu_run.py" <<'PY'
+import asyncio, importlib.util, json, os, re, sys, threading, time
+try:
+    pack = json.loads(os.environ.get("AEMU_PACK", "") or "{}")
+except Exception:
+    pack = {}
+if len(sys.argv) > 1:
+    print("session=" + re.sub(r"[^A-Za-z0-9_-]", "", str(pack.get("session", "")))[:80])
+    sys.exit(0)
+for key, name in (("offer", "AEMU_OFFER"), ("fps", "AEMU_FPS"), ("quality", "AEMU_QUALITY"), ("shots", "AEMU_KEEP_S"), ("record", "AEMU_RECORD")):
+    os.environ[name] = str(pack.get(key, ""))
+if os.environ.get("AEMU_KIND") == "apple" and not os.environ.get("AEMU_UDID"):
+    os.environ["AEMU_UDID"] = "booted"
+out = os.environ.get("AEMU_OUT", ".")
+found = importlib.util.spec_from_file_location("aemu_stream", os.path.join(os.path.dirname(os.path.abspath(__file__)), "aemu_stream.py"))
+stream = importlib.util.module_from_spec(found)
+found.loader.exec_module(stream)
+stream.MINUTES = 360
+stream.LIMIT = 6 * 3600
+def watch():
+    while not os.path.exists(os.path.join(out, "stream-stop")):
+        time.sleep(1)
+    stream.state["stop"] = True
+threading.Thread(target=watch, daemon=True).start()
+asyncio.run(stream.main())
+PY
+PY=$(command -v python3.13 || command -v python3.12 || command -v python3.11 || command -v python3 || command -v python)
+"$PY" -m venv "$RUNNER_TEMP/aemu-venv" || true
+VPY="$RUNNER_TEMP/aemu-venv/bin/python"
+[ -x "$VPY" ] || VPY="$RUNNER_TEMP/aemu-venv/Scripts/python.exe"
+[ -x "$VPY" ] || VPY="$PY"
+"$VPY" -m pip install --quiet --disable-pip-version-check aiortc pillow mss pyautogui || echo "The live view library did not install"
+"$VPY" "$RUNNER_TEMP/aemu_run.py" session >> "$GITHUB_OUTPUT"
+nohup "$VPY" "$RUNNER_TEMP/aemu_run.py" > "$AEMU_OUT/stream.log" 2>&1 &
+echo $! > "$AEMU_OUT/stream.pid"
+for I in $(seq 1 90); do [ -f "$AEMU_OUT/stream-ready" ] && break; sleep 1; done
+cat "$AEMU_OUT/stream.log" || true"#;
+
+const LIVE_END: &str = r#"OUT="$RUNNER_TEMP/aemu"
+touch "$OUT/stream-stop"
+for I in $(seq 1 45); do [ -f "$OUT/stream-done" ] && break; sleep 1; done
+tail -n 20 "$OUT/stream.log" 2>/dev/null || true"#;
+
+pub(crate) fn live_pack(inputs: &mut serde_json::Map<String, Value>) {
+    let mut pack = serde_json::Map::new();
+    for name in LIVE_PACKED {
+        if let Some(value) = inputs.remove(name) {
+            if name != "minutes" {
+                pack.insert(name.to_string(), value);
+            }
+        }
+    }
+    let on = |name: &str| pack.get(name).and_then(Value::as_str).map(|value| !value.is_empty() && value != "0").unwrap_or(false);
+    let wanted = on("offer") || on("record") || on("shots");
+    if !on("offer") {
+        pack.remove("offer");
+        pack.remove("session");
+    }
+    inputs.insert(LIVE_INPUT.into(), json!(if wanted { Value::Object(pack).to_string() } else { String::new() }));
+}
+
+struct Kid {
+    key: String,
+    rest: String,
+    at: usize,
+    end: usize,
+}
+
+fn yaml_indent(line: &str) -> usize {
+    line.len() - line.trim_start_matches(' ').len()
+}
+
+fn yaml_blank(line: &str) -> bool {
+    let trimmed = line.trim();
+    trimmed.is_empty() || trimmed.starts_with('#') || trimmed == "---"
+}
+
+fn yaml_item(line: &str) -> bool {
+    let trimmed = line.trim_start();
+    trimmed == "-" || trimmed.starts_with("- ")
+}
+
+fn yaml_key(line: &str) -> Option<(String, String)> {
+    let trimmed = line.trim();
+    let (key, after) = match trimmed.chars().next()? {
+        quote @ ('\'' | '"') => {
+            let close = trimmed[1..].find(quote)? + 1;
+            (trimmed[1..close].to_string(), trimmed[close + 1..].trim_start().strip_prefix(':')?)
+        }
+        _ => {
+            let bytes = trimmed.as_bytes();
+            let at = (0..bytes.len()).find(|at| bytes[*at] == b':' && (*at + 1 == bytes.len() || bytes[*at + 1] == b' '))?;
+            (trimmed[..at].trim().to_string(), &trimmed[at + 1..])
+        }
+    };
+    let mut rest = after.trim();
+    if rest.starts_with('#') {
+        rest = "";
+    } else if !rest.starts_with('\'') && !rest.starts_with('"') {
+        if let Some(cut) = rest.find(" #") {
+            rest = rest[..cut].trim();
+        }
+    }
+    Some((key, rest.to_string()))
+}
+
+fn yaml_kids(lines: &[String], from: usize, to: usize, above: Option<usize>) -> Vec<Kid> {
+    let mut kids: Vec<Kid> = Vec::new();
+    let Some(first) = (from..to).find(|at| !yaml_blank(&lines[*at])) else { return kids };
+    let level = yaml_indent(&lines[first]);
+    if above.map(|above| level <= above).unwrap_or(false) {
+        return kids;
+    }
+    let mut stop = to;
+    for at in first..to {
+        let line = &lines[at];
+        if yaml_blank(line) {
+            continue;
+        }
+        let indent = yaml_indent(line);
+        if indent < level {
+            stop = at;
+            break;
+        }
+        if indent == level && !yaml_item(line) {
+            if let Some(last) = kids.last_mut() {
+                last.end = at;
+            }
+            let (key, rest) = yaml_key(line).unwrap_or_default();
+            kids.push(Kid { key, rest, at, end: to });
+        }
+    }
+    if let Some(last) = kids.last_mut() {
+        last.end = stop;
+    }
+    kids
+}
+
+fn yaml_tail(lines: &[String], from: usize, end: usize, floor: usize) -> usize {
+    let loose = |line: &String| line.trim().is_empty() || (yaml_blank(line) && yaml_indent(line) <= floor);
+    (from..end).rev().find(|at| !loose(&lines[*at])).map(|at| at + 1).unwrap_or(from)
+}
+
+fn yaml_head(line: &str, rest: &str) -> String {
+    match line.rfind(rest) {
+        Some(at) if !rest.is_empty() => line[..at].trim_end().to_string(),
+        _ => line.trim_end().to_string(),
+    }
+}
+
+fn yaml_empty(rest: &str) -> bool {
+    matches!(rest, "{}" | "null" | "~")
+}
+
+type Added = Vec<(String, bool)>;
+
+fn live_input_lines(base: usize, unit: usize) -> Added {
+    let (outer, inner) = (" ".repeat(base), " ".repeat(base + unit));
+    vec![
+        (format!("{outer}{LIVE_INPUT}:"), false),
+        (format!("{inner}description: Set by AEMU when it starts this action. Leave it empty."), false),
+        (format!("{inner}type: string"), false),
+        (format!("{inner}required: false"), false),
+        (format!("{inner}default: ''"), false),
+    ]
+}
+
+fn live_step_lines(indent: usize, kind: &str, gap: bool) -> (Added, Added) {
+    let pad = " ".repeat(indent);
+    let line = |deep: usize, text: &str| (format!("{pad}{}{text}", " ".repeat(deep)), false);
+    let mut start: Added = vec![
+        (format!("{pad}- name: {}", LIVE_STEPS[0]), false),
+        line(2, "id: aemu_live"),
+        line(2, "if: ${{ inputs.aemu != '' }}"),
+        line(2, "continue-on-error: true"),
+        line(2, "shell: bash"),
+        line(2, "env:"),
+        line(4, "AEMU_PACK: ${{ inputs.aemu }}"),
+        line(4, &format!("AEMU_KIND: {kind}")),
+        line(4, "AEMU_STREAM_PY: |"),
+    ];
+    for each in STREAM_PY.replace("\r\n", "\n").lines() {
+        start.push((if each.trim().is_empty() { String::new() } else { format!("{pad}      {each}") }, true));
+    }
+    start.push(line(2, "run: |"));
+    for each in LIVE_RUN.lines() {
+        start.push(line(4, each));
+    }
+    if gap {
+        start.push((String::new(), false));
+    }
+    start.push((format!("{pad}- name: {}", LIVE_STEPS[1]), false));
+    for each in [
+        "if: ${{ inputs.aemu != '' && steps.aemu_live.outputs.session != '' }}",
+        "continue-on-error: true",
+        "uses: actions/upload-artifact@v4",
+        "with:",
+        "  name: aemu-answer-${{ steps.aemu_live.outputs.session }}",
+        "  path: ${{ runner.temp }}/aemu-answer",
+        "  if-no-files-found: ignore",
+        "  retention-days: 1",
+    ] {
+        start.push(line(2, each));
+    }
+    if gap {
+        start.push((String::new(), false));
+    }
+    let mut end: Added = Vec::new();
+    if gap {
+        end.push((String::new(), false));
+    }
+    end.push((format!("{pad}- name: {}", LIVE_STEPS[2]), false));
+    for each in ["if: ${{ always() && inputs.aemu != '' }}", "continue-on-error: true", "shell: bash", "run: |"] {
+        end.push(line(2, each));
+    }
+    for each in LIVE_END.lines() {
+        end.push(line(4, each));
+    }
+    if gap {
+        end.push((String::new(), false));
+    }
+    end.push((format!("{pad}- name: {}", LIVE_STEPS[3]), false));
+    for each in [
+        "if: ${{ always() && inputs.aemu != '' }}",
+        "continue-on-error: true",
+        "uses: actions/upload-artifact@v4",
+        "with:",
+        "  name: aemu-screen-${{ github.job }}-${{ strategy.job-index }}-${{ github.run_id }}",
+        "  path: ${{ runner.temp }}/aemu",
+        "  if-no-files-found: ignore",
+    ] {
+        end.push(line(2, each));
+    }
+    (start, end)
+}
+
+fn live_events(rest: &str) -> Option<Vec<String>> {
+    let names: Vec<String> = if rest.starts_with('[') && rest.ends_with(']') {
+        rest[1..rest.len() - 1].split(',').map(|name| name.trim().trim_matches(|c| c == '\'' || c == '"').to_string()).collect()
+    } else {
+        vec![rest.trim_matches(|c| c == '\'' || c == '"').to_string()]
+    };
+    let fine = names.iter().all(|name| !name.is_empty() && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_'));
+    fine.then_some(names)
+}
+
+fn live_trigger(lines: &[String], top: &[Kid], unit: usize) -> Result<Vec<(usize, usize, Added)>, String> {
+    let odd = || "AEMU cannot add its option to this action, because of how its \"on\" section is written. Nothing was changed.".to_string();
+    let on = top.iter().find(|kid| kid.key == "on" || kid.key == "true").ok_or_else(odd)?;
+    let pad = |count: usize| " ".repeat(count);
+    let mut edits = Vec::new();
+    if !on.rest.is_empty() {
+        let names = live_events(&on.rest).filter(|names| names.iter().any(|name| name == "workflow_dispatch")).ok_or_else(odd)?;
+        let mut made: Added = vec![(yaml_head(&lines[on.at], &on.rest), false)];
+        for name in &names {
+            made.push((format!("{}{name}:", pad(unit)), false));
+            if name == "workflow_dispatch" {
+                made.push((format!("{}inputs:", pad(unit * 2)), false));
+                made.extend(live_input_lines(unit * 3, unit));
+            }
+        }
+        edits.push((on.at, 1, made));
+        return Ok(edits);
+    }
+    let first = (on.at + 1..on.end).find(|at| !yaml_blank(&lines[*at])).ok_or_else(odd)?;
+    if yaml_item(&lines[first]) {
+        let level = yaml_indent(&lines[first]);
+        let mut seen = false;
+        for at in first..on.end {
+            if yaml_blank(&lines[at]) {
+                continue;
+            }
+            let name = lines[at].trim().strip_prefix('-').map(str::trim).unwrap_or("").to_string();
+            let names = live_events(&name).filter(|names| names.len() == 1 && yaml_indent(&lines[at]) == level).ok_or_else(odd)?;
+            let mut made: Added = vec![(format!("{}{}:", pad(level), names[0]), false)];
+            if names[0] == "workflow_dispatch" {
+                seen = true;
+                made.push((format!("{}inputs:", pad(level + unit)), false));
+                made.extend(live_input_lines(level + unit * 2, unit));
+            }
+            edits.push((at, 1, made));
+        }
+        return if seen { Ok(edits) } else { Err(odd()) };
+    }
+    let events = yaml_kids(lines, on.at + 1, on.end, Some(yaml_indent(&lines[on.at])));
+    let dispatch = events.iter().find(|kid| kid.key == "workflow_dispatch").ok_or_else(odd)?;
+    let level = yaml_indent(&lines[dispatch.at]);
+    if !dispatch.rest.is_empty() && !yaml_empty(&dispatch.rest) {
+        return Err(odd());
+    }
+    let parts = yaml_kids(lines, dispatch.at + 1, dispatch.end, Some(level));
+    let Some(inputs) = parts.iter().find(|kid| kid.key == "inputs") else {
+        let deep = parts.first().map(|kid| yaml_indent(&lines[kid.at])).unwrap_or(level + unit);
+        let mut made: Added = vec![(yaml_head(&lines[dispatch.at], &dispatch.rest), false), (format!("{}inputs:", pad(deep)), false)];
+        made.extend(live_input_lines(deep + unit, unit));
+        if dispatch.rest.is_empty() {
+            made.remove(0);
+            edits.push((dispatch.at + 1, 0, made));
+        } else {
+            edits.push((dispatch.at, 1, made));
+        }
+        return Ok(edits);
+    };
+    let inner = yaml_indent(&lines[inputs.at]);
+    if !inputs.rest.is_empty() {
+        if !yaml_empty(&inputs.rest) {
+            return Err(odd());
+        }
+        let mut made: Added = vec![(yaml_head(&lines[inputs.at], &inputs.rest), false)];
+        made.extend(live_input_lines(inner + unit, unit));
+        edits.push((inputs.at, 1, made));
+        return Ok(edits);
+    }
+    let fields = yaml_kids(lines, inputs.at + 1, inputs.end, Some(inner));
+    let deep = fields.first().map(|kid| yaml_indent(&lines[kid.at])).unwrap_or(inner + unit);
+    let gap = fields.len() > 1 && fields[1..].iter().any(|kid| lines[kid.at - 1].trim().is_empty());
+    let mut made = live_input_lines(deep, unit);
+    if gap {
+        made.insert(0, (String::new(), false));
+    }
+    edits.push((yaml_tail(lines, inputs.at + 1, inputs.end, deep), 0, made));
+    Ok(edits)
+}
+
+fn live_guess(text: &str) -> &'static str {
+    let lower = text.to_lowercase();
+    if lower.contains("android-emulator-runner") || lower.contains("emulator -avd") || lower.contains("avdmanager") {
+        "android"
+    } else if lower.contains("simctl") || lower.contains("platform=ios simulator") || lower.contains("iphonesimulator") {
+        "apple"
+    } else {
+        "desktop"
+    }
+}
+
+fn live_plain(doc: &serde_yaml::Value, jobs: &[String]) -> Option<serde_yaml::Value> {
+    use serde_yaml::{Mapping, Value as Yaml};
+    let mut top = doc.as_mapping()?.clone();
+    let key = top.keys().find(|key| key.as_str() == Some("on") || key.as_bool() == Some(true))?.clone();
+    let mut events = match top.get(&key)? {
+        Yaml::String(name) => Mapping::from_iter([(Yaml::String(name.clone()), Yaml::Null)]),
+        Yaml::Sequence(names) => names.iter().map(|name| (name.clone(), Yaml::Null)).collect(),
+        Yaml::Mapping(events) => events.clone(),
+        _ => return None,
+    };
+    let mut dispatch = events.get("workflow_dispatch").and_then(Yaml::as_mapping).cloned().unwrap_or_default();
+    let mut inputs = dispatch.get("inputs").and_then(Yaml::as_mapping).cloned().unwrap_or_default();
+    inputs.remove(LIVE_INPUT);
+    dispatch.insert("inputs".into(), Yaml::Mapping(inputs));
+    events.insert("workflow_dispatch".into(), Yaml::Mapping(dispatch));
+    top.insert(key, Yaml::Mapping(events));
+    let mut all = top.get("jobs")?.as_mapping()?.clone();
+    for id in jobs {
+        let mut job = all.get(id.as_str())?.as_mapping()?.clone();
+        let steps: Vec<Yaml> = job
+            .get("steps")?
+            .as_sequence()?
+            .iter()
+            .filter(|step| !LIVE_STEPS.contains(&step.get("name").and_then(Yaml::as_str).unwrap_or("")))
+            .cloned()
+            .collect();
+        job.insert("steps".into(), Yaml::Sequence(steps));
+        all.insert(id.as_str().into(), Yaml::Mapping(job));
+    }
+    top.insert("jobs".into(), Yaml::Mapping(all));
+    Some(Yaml::Mapping(top))
+}
+
+fn live_plan(source: &str, wanted: Option<Vec<String>>, kinds: &Value) -> Result<Value, String> {
+    let windows = source.contains("\r\n");
+    let clean = source.replace("\r\n", "\n");
+    let unreadable = || "AEMU could not read this action's file. Nothing was changed.".to_string();
+    let doc: serde_yaml::Value = serde_yaml::from_str(&clean).map_err(|_| unreadable())?;
+    let (startable, inputs) = dispatch_inputs(&clean);
+    if !startable {
+        return Err("This action cannot be started by hand, so AEMU's options would never be used. Its file needs a \"workflow_dispatch\" trigger first.".into());
+    }
+    if inputs.iter().any(|input| input["name"] == LIVE_INPUT) {
+        return Ok(json!({ "already": true }));
+    }
+    let lines: Vec<String> = clean.split('\n').map(String::from).collect();
+    let top = yaml_kids(&lines, 0, lines.len(), None);
+    let jobs = top.iter().find(|kid| kid.key == "jobs").ok_or_else(unreadable)?;
+    let all = yaml_kids(&lines, jobs.at + 1, jobs.end, Some(0));
+    let unit = all.first().map(|kid| yaml_indent(&lines[kid.at])).filter(|unit| *unit > 0).unwrap_or(2);
+    let mut edits = live_trigger(&lines, &top, unit)?;
+    let mut listed = Vec::new();
+    let mut chosen = Vec::new();
+    for job in &all {
+        let parsed = &doc["jobs"][job.key.as_str()];
+        let fields = yaml_kids(&lines, job.at + 1, job.end, Some(yaml_indent(&lines[job.at])));
+        let steps = fields.iter().find(|kid| kid.key == "steps");
+        let first = steps.and_then(|steps| (steps.at + 1..steps.end).find(|at| !yaml_blank(&lines[*at])));
+        let why = match (steps, first) {
+            (None, _) if fields.iter().any(|kid| kid.key == "uses") => "This job runs another action file, so it has no steps of its own.",
+            (None, _) => "This job has no steps.",
+            (Some(steps), _) if !steps.rest.is_empty() => "This job's steps are written on one line, which AEMU does not change.",
+            (Some(_), Some(first)) if yaml_item(&lines[first]) && parsed["steps"].is_sequence() => "",
+            _ => "AEMU could not read this job's steps.",
+        };
+        let can = why.is_empty();
+        let block: String = lines[job.at..job.end].join("\n");
+        let kind = kinds[job.key.as_str()].as_str().filter(|kind| LIVE_KINDS.contains(kind)).unwrap_or_else(|| live_guess(&block)).to_string();
+        let picked = can && wanted.as_ref().map(|wanted| wanted.contains(&job.key)).unwrap_or(true);
+        let runs_on = match &parsed["runs-on"] {
+            serde_yaml::Value::Sequence(labels) => labels.iter().map(scalar).collect::<Vec<_>>().join(", "),
+            other => scalar(other),
+        };
+        let name = parsed["name"].as_str().unwrap_or(&job.key).to_string();
+        listed.push(json!({ "id": job.key, "name": name, "runsOn": runs_on, "can": can, "why": why, "kind": kind, "picked": picked }));
+        if !picked {
+            continue;
+        }
+        let (steps, first) = (steps.unwrap(), first.unwrap());
+        let level = yaml_indent(&lines[first]);
+        let starts: Vec<usize> = (first..steps.end).filter(|at| !yaml_blank(&lines[*at]) && yaml_indent(&lines[*at]) == level && yaml_item(&lines[*at])).collect();
+        let gap = starts.iter().skip(1).any(|at| lines[*at - 1].trim().is_empty());
+        let (before, after) = live_step_lines(level, &kind, gap);
+        edits.push((first, 0, before));
+        edits.push((yaml_tail(&lines, steps.at + 1, steps.end, level), 0, after));
+        chosen.push(job.key.clone());
+    }
+    if !listed.iter().any(|job| job["can"] == true) {
+        return Err("None of this action's jobs has steps AEMU can add to. Nothing was changed.".into());
+    }
+    edits.sort_by_key(|edit| edit.0);
+    let mut rows = Vec::new();
+    let mut made: Vec<&str> = Vec::new();
+    let mut added = 0;
+    let mut next = edits.iter().peekable();
+    let mut at = 0;
+    while at <= lines.len() {
+        let mut skip = 0;
+        while let Some(edit) = next.peek().copied().filter(|edit| edit.0 == at) {
+            for gone in &lines[at + skip..at + skip + edit.1] {
+                rows.push(json!({ "t": "-", "s": gone }));
+            }
+            skip += edit.1;
+            for (text, fold) in &edit.2 {
+                rows.push(json!({ "t": "+", "s": text, "f": fold }));
+                made.push(text);
+                added += 1;
+            }
+            next.next();
+        }
+        at += skip;
+        if skip == 0 {
+            if at < lines.len() {
+                rows.push(json!({ "t": " ", "s": lines[at] }));
+                made.push(&lines[at]);
+            }
+            at += 1;
+        }
+    }
+    let after = made.join("\n");
+    let safe = if chosen.is_empty() {
+        true
+    } else {
+        let changed: Option<serde_yaml::Value> = serde_yaml::from_str(&after).ok();
+        let same = changed.as_ref().and_then(|changed| live_plain(changed, &chosen)) == live_plain(&doc, &chosen);
+        let counted = changed
+            .map(|changed| chosen.iter().all(|id| items_yaml(&changed["jobs"][id.as_str()]["steps"]) == items_yaml(&doc["jobs"][id.as_str()]["steps"]) + LIVE_STEPS.len()))
+            .unwrap_or(false);
+        same && counted && dispatch_inputs(&after).1.iter().any(|input| input["name"] == LIVE_INPUT)
+    };
+    if !safe {
+        return Err("AEMU could not add its steps to this action without risking other changes, so it stopped. Nothing was changed.".into());
+    }
+    Ok(json!({
+        "already": false,
+        "jobs": listed,
+        "rows": rows,
+        "added": added,
+        "after": if windows { after.replace('\n', "\r\n") } else { after },
+        "ready": !chosen.is_empty()
+    }))
+}
+
+fn items_yaml(value: &serde_yaml::Value) -> usize {
+    value.as_sequence().map(Vec::len).unwrap_or(0)
+}
+
 fn slim_run(run: &Value) -> Value {
     json!({
         "id": run["id"],
@@ -814,6 +1314,8 @@ impl Core {
             "repos" => self.repos().await,
             "repo" => self.repo(&body).await,
             "workflow" => self.workflow(&body).await,
+            "liveAddPlan" => self.live_add_plan(&body).await,
+            "liveAddPush" => self.live_add_push(&body).await,
             "install" => self.install(&body).await,
             "start" => self.start(&body).await,
             "runs" => self.runs(&body).await,
@@ -1620,6 +2122,68 @@ impl Core {
         Ok(json!({ "startable": startable, "inputs": inputs }))
     }
 
+    async fn live_add_file(&self, repo: &str, file: &str, branch: &str) -> Res<(String, String)> {
+        let found = self.gh(Method::GET, &format!("/repos/{repo}/contents/.github/workflows/{file}?ref={}", urlencoding::encode(branch)), None).await?;
+        let packed: String = found["content"].as_str().unwrap_or("").chars().filter(|c| !c.is_whitespace()).collect();
+        let bytes = base64::engine::general_purpose::STANDARD.decode(packed).unwrap_or_default();
+        let source = String::from_utf8(bytes).map_err(|_| fail("AEMU could not read this action's file."))?;
+        Ok((source, found["sha"].as_str().unwrap_or("").to_string()))
+    }
+
+    async fn live_add_plan(&self, body: &Value) -> Res {
+        let repo = need_repo(body)?;
+        let (file, branch) = (text(body, "file"), text(body, "ref"));
+        if !workflow_file(file) || branch.is_empty() {
+            return Err(fail("Pick an action and a branch first"));
+        }
+        let (source, sha) = self.live_add_file(&repo, file, branch).await?;
+        let wanted = body.get("jobs").and_then(Value::as_array).map(|list| list.iter().filter_map(|id| id.as_str().map(String::from)).collect());
+        let mut plan = live_plan(&source, wanted, &body["kinds"]).map_err(fail)?;
+        plan["sha"] = json!(sha);
+        plan["file"] = json!(file);
+        plan["branch"] = json!(branch);
+        Ok(plan)
+    }
+
+    async fn live_add_push(&self, body: &Value) -> Res {
+        let repo = need_repo(body)?;
+        let (file, branch, sha, content) = (text(body, "file"), text(body, "ref"), text(body, "sha"), body["content"].as_str().unwrap_or(""));
+        if !workflow_file(file) || branch.is_empty() || sha.is_empty() || content.is_empty() {
+            return Err(fail("There is nothing to push"));
+        }
+        let (source, now) = self.live_add_file(&repo, file, branch).await?;
+        if now != sha {
+            return Err(fail("This action was changed on GitHub after you opened it here. Close this window and open it again to see the new version."));
+        }
+        let wanted = body.get("jobs").and_then(Value::as_array).map(|list| list.iter().filter_map(|id| id.as_str().map(String::from)).collect());
+        let plan = live_plan(&source, wanted, &body["kinds"]).map_err(fail)?;
+        if plan["after"].as_str() != Some(content) {
+            return Err(fail("The change no longer matches what you reviewed, so nothing was pushed. Close this window and open it again."));
+        }
+        let mut target = branch.to_string();
+        if body["fresh"] == true {
+            let head = self.gh(Method::GET, &format!("/repos/{repo}/git/ref/heads/{}", urlencoding::encode(branch)), None).await?;
+            let stem: String = file.rsplit_once('.').map(|(stem, _)| stem).unwrap_or(file).chars().map(|c| if c.is_ascii_alphanumeric() { c } else { '-' }).collect();
+            target = format!("aemu-options-{stem}");
+            match self.gh(Method::POST, &format!("/repos/{repo}/git/refs"), Some(json!({ "ref": format!("refs/heads/{target}"), "sha": head["object"]["sha"] }))).await {
+                Ok(_) => {}
+                Err(error) if error.status == 422 => return Err(fail(format!("A branch named {target} already exists in this repository. Merge or delete it on GitHub, then try again."))),
+                Err(error) => return Err(error),
+            }
+        }
+        let payload = json!({
+            "message": format!("Add AEMU options to {file}"),
+            "content": base64::engine::general_purpose::STANDARD.encode(content),
+            "sha": sha,
+            "branch": target
+        });
+        match self.gh(Method::PUT, &format!("/repos/{repo}/contents/.github/workflows/{file}"), Some(payload)).await {
+            Ok(done) => Ok(json!({ "pushed": true, "branch": target, "fresh": body["fresh"] == true, "url": done["commit"]["html_url"] })),
+            Err(error) if body["fresh"] != true && matches!(error.status, 403 | 409 | 422) => Ok(json!({ "pushed": false, "refused": error.message })),
+            Err(error) => Err(error),
+        }
+    }
+
     pub(crate) async fn install(&self, body: &Value) -> Res {
         let repo = need_repo(body)?;
         let named = text(body, "name");
@@ -1670,6 +2234,9 @@ impl Core {
                 };
                 inputs.insert(name.clone(), Value::String(as_text));
             }
+        }
+        if body["pack"] == true {
+            live_pack(&mut inputs);
         }
         self.gh(
             Method::POST,
@@ -1999,6 +2566,110 @@ impl Core {
                 Page::Html(200, page("You are signed in", "<p>Close this tab and go back to AEMU.</p>"))
             }
             Err(error) => Page::Html(400, page("Sign-in did not complete", &format!("<p>{}</p>", esc(&error.message)))),
+        }
+    }
+}
+
+#[cfg(test)]
+mod live_tests {
+    use super::*;
+
+    fn plan(source: &str) -> Value {
+        live_plan(source, None, &Value::Null).expect("plan")
+    }
+
+    fn check(source: &str, jobs: usize) {
+        let made = plan(source);
+        let after = made["after"].as_str().unwrap();
+        let doc: serde_yaml::Value = serde_yaml::from_str(&after.replace("\r\n", "\n")).unwrap();
+        assert!(dispatch_inputs(after).1.iter().any(|input| input["name"] == "aemu"));
+        let mut seen = 0;
+        for (_, job) in doc["jobs"].as_mapping().unwrap() {
+            let Some(steps) = job["steps"].as_sequence() else { continue };
+            if steps.first().unwrap()["name"] == LIVE_STEPS[0] {
+                assert_eq!(steps[1]["name"], LIVE_STEPS[1]);
+                assert_eq!(steps[steps.len() - 2]["name"], LIVE_STEPS[2]);
+                assert_eq!(steps[steps.len() - 1]["name"], LIVE_STEPS[3]);
+                assert!(steps[0]["env"]["AEMU_STREAM_PY"].as_str().unwrap().contains("asyncio.run(main())"));
+                assert!(steps[0]["run"].as_str().unwrap().contains("aemu_run.py"));
+                seen += 1;
+            }
+        }
+        assert_eq!(seen, jobs);
+        assert_eq!(live_plan(after, None, &Value::Null).unwrap()["already"], true);
+    }
+
+    #[test]
+    fn scalar_trigger() {
+        check("name: A\non: workflow_dispatch\njobs:\n  build:\n    runs-on: ubuntu-latest\n    steps:\n    - uses: actions/checkout@v4\n    - run: |\n        echo hi\n        # last line of the script\n", 1);
+    }
+
+    #[test]
+    fn list_trigger() {
+        check("name: A\n'on': [push, workflow_dispatch]\njobs:\n  build:\n    runs-on: ubuntu-latest\n    steps:\n      - run: echo hi", 1);
+        check("name: A\non:\n  - push\n  - workflow_dispatch\njobs:\n  build:\n    runs-on: ubuntu-latest\n    steps:\n      - run: echo hi\n", 1);
+    }
+
+    #[test]
+    fn map_trigger() {
+        check("on:\n  push:\n    branches: [main]\n  workflow_dispatch:\n\njobs:\n  a:\n    runs-on: macos-15\n    steps:\n      - run: echo a\n\n      - run: echo b\n\n  b:\n    needs: a\n    uses: ./.github/workflows/other.yml\n  c:\n    runs-on: windows-latest\n    steps:\n      - name: C\n        run: echo c\n# end\n", 2);
+        check("on:\n  workflow_dispatch: {}\n  push:\njobs:\n  a:\n    runs-on: x\n    steps:\n      - run: echo a\n", 1);
+        check("on:\r\n  workflow_dispatch:\r\n    inputs:\r\n      kind:\r\n        description: |\r\n          Kind\r\n          # of build\r\n        type: choice\r\n        options: [a, b]\r\n\r\n      machine:\r\n        type: string\r\n\r\nenv:\r\n  X: 1\r\njobs:\r\n  a:\r\n    runs-on: x\r\n    steps:\r\n      - run: echo a\r\n", 1);
+        check("on:\n  workflow_dispatch:\n    inputs: {}\njobs:\n  a:\n    runs-on: x\n    steps:\n      - run: echo a\n", 1);
+    }
+
+    #[test]
+    fn refusals() {
+        assert!(live_plan("on: push\njobs:\n  a:\n    runs-on: x\n    steps:\n      - run: echo a\n", None, &Value::Null).is_err());
+        assert!(live_plan("on: workflow_dispatch\njobs:\n  a:\n    uses: ./x.yml\n", None, &Value::Null).is_err());
+        assert!(live_plan("on: workflow_dispatch\njobs:\n  a:\n    runs-on: x\n    steps: [{run: echo}]\n", None, &Value::Null).is_err());
+    }
+
+    #[test]
+    fn only_adds() {
+        let source = "on:\n  workflow_dispatch:\n    inputs:\n      a:\n        type: string\njobs:\n  one:\n    runs-on: x\n    steps:\n      - run: echo a\n  two:\n    runs-on: x\n    steps:\n      - run: echo b\n";
+        let made = live_plan(source, Some(vec!["two".into()]), &json!({ "two": "android" })).unwrap();
+        let rows = made["rows"].as_array().unwrap();
+        assert!(rows.iter().all(|row| row["t"] != "-"));
+        let kept: Vec<&str> = rows.iter().filter(|row| row["t"] == " ").map(|row| row["s"].as_str().unwrap()).collect();
+        assert_eq!(kept.join("\n"), source);
+        assert!(made["after"].as_str().unwrap().contains("AEMU_KIND: android"));
+        let doc: serde_yaml::Value = serde_yaml::from_str(made["after"].as_str().unwrap()).unwrap();
+        assert_eq!(doc["jobs"]["one"]["steps"].as_sequence().unwrap().len(), 1);
+        assert_eq!(doc["jobs"]["two"]["steps"].as_sequence().unwrap().len(), 5);
+    }
+
+    #[test]
+    fn packing() {
+        let mut inputs = serde_json::Map::new();
+        for (name, value) in [("kind", "x"), ("fps", "10"), ("quality", "720"), ("shots", "0"), ("record", "0"), ("minutes", "5")] {
+            inputs.insert(name.into(), json!(value));
+        }
+        let mut off = inputs.clone();
+        live_pack(&mut off);
+        assert_eq!(off["aemu"], "");
+        assert_eq!(off["kind"], "x");
+        assert_eq!(off.len(), 2);
+        inputs.insert("shots".into(), json!("5"));
+        live_pack(&mut inputs);
+        let pack: Value = serde_json::from_str(inputs["aemu"].as_str().unwrap()).unwrap();
+        assert_eq!(pack, json!({ "fps": "10", "quality": "720", "shots": "5", "record": "0" }));
+    }
+
+    #[test]
+    fn samples() {
+        let Ok(folder) = std::env::var("AEMU_LIVE_SAMPLES") else { return };
+        for entry in std::fs::read_dir(folder).unwrap().flatten() {
+            let source = std::fs::read_to_string(entry.path()).unwrap();
+            match live_plan(&source, None, &Value::Null) {
+                Ok(made) => {
+                    println!("{}: added {} lines, jobs {}", entry.path().display(), made["added"], made["jobs"]);
+                    if let Ok(out) = std::env::var("AEMU_LIVE_OUT") {
+                        std::fs::write(std::path::Path::new(&out).join(entry.file_name()), made["after"].as_str().unwrap_or("")).unwrap();
+                    }
+                }
+                Err(error) => println!("{}: {error}", entry.path().display()),
+            }
         }
     }
 }

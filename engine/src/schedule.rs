@@ -541,6 +541,9 @@ impl Core {
         if has("record") {
             inputs.insert("record".into(), json!(if video { "1" } else { "0" }));
         }
+        if has("aemu") {
+            crate::core::live_pack(inputs);
+        }
     }
 
     async fn session_event(&self, task: &Value, event: &Value) -> Result<String, String> {
