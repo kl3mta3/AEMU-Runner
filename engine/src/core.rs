@@ -876,7 +876,8 @@ fn live_plan(source: &str, wanted: Option<Vec<String>>, kinds: &Value) -> Result
     if !startable {
         return Err("This action cannot be started by hand, so AEMU's options would never be used. Its file needs a \"workflow_dispatch\" trigger first.".into());
     }
-    if inputs.iter().any(|input| input["name"] == LIVE_INPUT) {
+    let named = |name: &str| inputs.iter().any(|input| input["name"] == name);
+    if named(LIVE_INPUT) || (named("offer") && named("session")) {
         return Ok(json!({ "already": true }));
     }
     let lines: Vec<String> = clean.split('\n').map(String::from).collect();
@@ -2620,6 +2621,7 @@ mod live_tests {
 
     #[test]
     fn refusals() {
+        assert_eq!(live_plan("on:\n  workflow_dispatch:\n    inputs:\n      offer:\n        type: string\n      session:\n        type: string\njobs:\n  a:\n    runs-on: x\n    steps:\n      - run: echo a\n", None, &Value::Null).unwrap()["already"], true);
         assert!(live_plan("on: push\njobs:\n  a:\n    runs-on: x\n    steps:\n      - run: echo a\n", None, &Value::Null).is_err());
         assert!(live_plan("on: workflow_dispatch\njobs:\n  a:\n    uses: ./x.yml\n", None, &Value::Null).is_err());
         assert!(live_plan("on: workflow_dispatch\njobs:\n  a:\n    runs-on: x\n    steps: [{run: echo}]\n", None, &Value::Null).is_err());
