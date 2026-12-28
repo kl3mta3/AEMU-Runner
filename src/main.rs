@@ -14,9 +14,11 @@ mod notify;
 mod remote;
 #[path = "../engine/src/schedule.rs"]
 mod schedule;
+mod relay;
 
 use crate::core::{home, random_hex, sha_hex, Core, Store};
 use axum::body::Bytes;
+use axum::extract::ws::{WebSocket, WebSocketUpgrade};
 use axum::extract::{ConnectInfo, Path, State};
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
@@ -32,8 +34,13 @@ const OPS: [&str; 26] = [
     "state", "loginDevice", "devicePoll", "logout", "taskList", "taskSave", "taskDelete", "taskCopy", "taskRun", "taskStop", "savedList", "notifyList", "notifySave",
     "notifyDelete", "notifyTest", "historyList", "statsList", "settingsGet", "settingsSet", "deviceList", "deviceRevoke", "deviceForget", "jobStart", "jobStatus", "jobStop", "about",
 ];
-const OWN_OPS: [&str; 7] = ["monitor", "cacheInfo", "cacheClear", "deviceInvite", "deviceRevokeTag", "secretSet", "blockClear"];
-const OWNER_ONLY: [&str; 5] = ["deviceInvite", "deviceRevoke", "deviceRevokeTag", "secretSet", "blockClear"];
+const OWN_OPS: [&str; 10] = ["monitor", "cacheInfo", "cacheClear", "deviceInvite", "deviceRevokeTag", "secretSet", "blockClear", "relaySet", "repoList", "repoClone"];
+const OWNER_ONLY: [&str; 6] = ["deviceInvite", "deviceRevoke", "deviceRevokeTag", "secretSet", "blockClear", "relaySet"];
+const GIT_OPS: [&str; 24] = [
+    "gitStatus", "gitDiff", "gitHistory", "gitCommitDiff", "gitCommit", "gitUndo", "gitPush", "gitPull", "gitFetch", "gitCheckout", "gitUnstash", "gitBranchNew", "gitBranchRename",
+    "gitBranchDelete", "gitMerge", "gitCompare", "gitDiscard", "gitAbort", "gitRevert", "gitBranchAt", "gitTag", "gitCheckoutCommit", "gitCherryPick", "gitReset",
+];
+const RELAY_TRIES_A_MINUTE: u32 = 60;
 const MAX_MISSES: u32 = 10;
 const TRIES_A_MINUTE: usize = 5;
 const SHORT_BLOCK: Duration = Duration::from_secs(15 * 60);
@@ -77,6 +84,11 @@ struct Runner {
     per_minute: usize,
     max_misses: u32,
     limits: bool,
+    relay: relay::Relay,
+    relay_on: std::sync::atomic::AtomicBool,
+    relay_recent: Mutex<HashMap<IpAddr, (Instant, u32)>>,
+    stun_port: u16,
+    stun_host: String,
 }
 
 type Shared = State<Arc<Runner>>;
@@ -101,7 +113,10 @@ fn same(left: &str, right: &str) -> bool {
 }
 
 fn caller(runner: &Runner, headers: &HeaderMap) -> Option<String> {
-    let given = headers.get("authorization")?.to_str().ok()?.strip_prefix("Bearer ")?;
+    known(runner, headers.get("authorization")?.to_str().ok()?.strip_prefix("Bearer ")?)
+}
+
+fn known(runner: &Runner, given: &str) -> Option<String> {
     let (id, secret) = given.split_once('.')?;
     if id.is_empty() || !id.chars().all(|c| c.is_ascii_alphanumeric()) {
         return None;
@@ -130,6 +145,7 @@ fn about(runner: &Runner) -> Value {
         "runner": runner.id,
         "name": runner.name,
         "devices": runner.core.db.list("device").len(),
+        "relay": runner.relay_on.load(std::sync::atomic::Ordering::Relaxed),
         "pairing": if runner.secret.lock().unwrap().is_some() { "secret" } else { "code" }
     })
 }
@@ -337,7 +353,89 @@ async fn pair(State(runner): Shared, ConnectInfo(peer): ConnectInfo<SocketAddr>,
     answer(StatusCode::OK, json!({ "runner": runner.id, "name": runner.name, "token": format!("{id}.{made}"), "owner": owner }))
 }
 
+fn relay_extra(runner: &Runner, headers: &HeaderMap) -> Value {
+    if runner.stun_port == 0 {
+        return json!({});
+    }
+    let named = if runner.stun_host.is_empty() {
+        let host = headers.get("x-forwarded-host").or_else(|| headers.get("host")).and_then(|value| value.to_str().ok()).unwrap_or("");
+        let host = host.split(',').next().unwrap_or("").trim();
+        match host.rsplit_once(':') {
+            Some((name, port)) if !name.ends_with(']') && port.chars().all(|c| c.is_ascii_digit()) && !name.contains(':') => name.to_string(),
+            _ => host.to_string(),
+        }
+    } else {
+        runner.stun_host.clone()
+    };
+    if named.is_empty() {
+        json!({})
+    } else {
+        json!({ "stun": format!("{named}:{}", runner.stun_port) })
+    }
+}
+
+fn barred(runner: &Runner, ip: &IpAddr) -> bool {
+    if !runner.limits {
+        return false;
+    }
+    let now = Instant::now();
+    if runner.watch.lock().unwrap().get(ip).and_then(|seen| seen.until).map(|until| until > now).unwrap_or(false) {
+        return true;
+    }
+    let mut recent = runner.relay_recent.lock().unwrap();
+    if recent.len() > MAX_WATCHED {
+        recent.retain(|_, (at, _)| now.duration_since(*at) < Duration::from_secs(60));
+    }
+    let entry = recent.entry(*ip).or_insert((now, 0));
+    if now.duration_since(entry.0) >= Duration::from_secs(60) {
+        *entry = (now, 0);
+    }
+    entry.1 += 1;
+    entry.1 > RELAY_TRIES_A_MINUTE
+}
+
+async fn relay_ws(State(runner): Shared, ConnectInfo(peer): ConnectInfo<SocketAddr>, headers: HeaderMap, upgrade: WebSocketUpgrade) -> Response {
+    if !secure(&headers) {
+        return refuse(StatusCode::BAD_REQUEST, "Use https:// to reach this runner");
+    }
+    if !runner.relay_on.load(std::sync::atomic::Ordering::Relaxed) {
+        return refuse(StatusCode::FORBIDDEN, "This runner's relay is turned off");
+    }
+    let ip = client(&runner, peer, &headers);
+    if barred(&runner, &ip) {
+        return refuse(StatusCode::TOO_MANY_REQUESTS, "Too many tries from your address. Try again later.");
+    }
+    let extra = relay_extra(&runner, &headers);
+    upgrade.max_message_size(relay::MAX_FRAME).max_frame_size(relay::MAX_FRAME).on_upgrade(move |socket| relay_run(runner, socket, ip, extra))
+}
+
+async fn relay_run(runner: Arc<Runner>, mut socket: WebSocket, ip: IpAddr, extra: Value) {
+    let Some(text) = relay::first(&mut socket).await else { return };
+    match relay::read_hello(&text) {
+        None => {
+            let _ = miss(&runner, ip, "bad relay hello");
+            relay::refuse(socket, "That is not a relay request this runner understands.").await
+        }
+        Some(relay::Hello::Host { room, token }) => match known(&runner, &token) {
+            Some(device) => runner.relay.host(socket, room, device, extra).await,
+            None => {
+                let _ = miss(&runner, ip, "relay host with no pairing");
+                relay::refuse(socket, "This device is not paired with the runner").await
+            }
+        },
+        Some(relay::Hello::Attach { token, link, .. }) => match known(&runner, &token) {
+            Some(_) => runner.relay.attach(socket, link).await,
+            None => {
+                let _ = miss(&runner, ip, "relay host with no pairing");
+                relay::refuse(socket, "This device is not paired with the runner").await
+            }
+        },
+        Some(relay::Hello::Guest { room }) => runner.relay.guest(socket, room, extra).await,
+    }
+}
+
 fn drop_device(runner: &Runner, id: &str) {
+    runner.relay.drop_owner(id);
     runner.core.store.save(&format!("device.{id}"), None);
     let _ = runner.core.db.remove("device", id);
 }
@@ -349,7 +447,7 @@ async fn api(State(runner): Shared, headers: HeaderMap, Path(name): Path<String>
     let Some(device) = caller(&runner, &headers) else {
         return refuse(StatusCode::UNAUTHORIZED, "This device is not paired with the runner");
     };
-    if !OPS.contains(&name.as_str()) && !OWN_OPS.contains(&name.as_str()) {
+    if !OPS.contains(&name.as_str()) && !OWN_OPS.contains(&name.as_str()) && !GIT_OPS.contains(&name.as_str()) {
         return refuse(StatusCode::NOT_FOUND, "The runner does not do that");
     }
     let given: Value = if body.is_empty() { json!({}) } else { serde_json::from_slice(&body).unwrap_or(json!({})) };
@@ -399,6 +497,13 @@ async fn api(State(runner): Shared, headers: HeaderMap, Path(name): Path<String>
                     "devices": runner.core.db.list("device"),
                     "invites": invites,
                     "blocked": blocked(&runner),
+                    "relay": {
+                        "on": runner.relay_on.load(std::sync::atomic::Ordering::Relaxed),
+                        "computers": runner.relay.counts().0,
+                        "links": runner.relay.counts().1,
+                        "moved": runner.relay.moved.load(std::sync::atomic::Ordering::Relaxed),
+                        "stun": runner.stun_port
+                    },
                     "now": now
                 }),
             )
@@ -415,6 +520,46 @@ async fn api(State(runner): Shared, headers: HeaderMap, Path(name): Path<String>
             }
             println!("The pairing block for {ip} was lifted from AEMU.");
             answer(StatusCode::OK, json!({}))
+        }
+        "relaySet" => {
+            let on = given["on"] == true;
+            if runner.core.db.set_setting("relayOff", &json!(!on)).is_err() {
+                return refuse(StatusCode::INTERNAL_SERVER_ERROR, "The runner could not save that");
+            }
+            runner.relay_on.store(on, std::sync::atomic::Ordering::Relaxed);
+            if !on {
+                runner.relay.drop_all();
+            }
+            println!("The relay was turned {} from AEMU.", if on { "on" } else { "off" });
+            answer(StatusCode::OK, json!({ "on": on }))
+        }
+        "repoList" => {
+            let folder = cache_folder();
+            let mut found: Vec<Value> = std::fs::read_dir(&folder)
+                .map(|entries| {
+                    entries
+                        .flatten()
+                        .filter(|entry| entry.path().join(".git").exists())
+                        .filter_map(|entry| entry.file_name().to_str().map(|name| name.replacen("__", "/", 1)))
+                        .map(|repo| json!({ "repo": repo }))
+                        .collect()
+                })
+                .unwrap_or_default();
+            found.sort_by(|a, b| a["repo"].as_str().cmp(&b["repo"].as_str()));
+            answer(StatusCode::OK, json!({ "repos": found }))
+        }
+        "repoClone" => {
+            let repo = match crate::core::need_repo(&given) {
+                Ok(found) => found,
+                Err(error) => return refuse(StatusCode::BAD_REQUEST, &error.message),
+            };
+            if !runner.core.signed_in() {
+                return refuse(StatusCode::CONFLICT, "Sign the runner in to GitHub first");
+            }
+            match runner.core.runner_copy(&repo).await {
+                Ok(()) => answer(StatusCode::OK, json!({ "repo": repo })),
+                Err(error) => refuse(StatusCode::BAD_REQUEST, &error),
+            }
         }
         "cacheInfo" => answer(StatusCode::OK, cache_info()),
         "cacheClear" => {
@@ -562,6 +707,10 @@ async fn main() {
     let preset: String = std::env::var("AEMU_PAIR_CODE").unwrap_or_default().chars().filter(|c| c.is_ascii_alphanumeric()).collect::<String>().to_uppercase();
     let code = if preset.len() >= 8 { preset } else { random_hex(4).to_uppercase() };
     let by_secret = secret.is_some();
+    let stun_port: u16 = std::env::var("AEMU_STUN_PORT").ok().and_then(|given| given.trim().parse().ok()).unwrap_or(3478);
+    if stun_port != 0 {
+        tokio::spawn(relay::stun(stun_port));
+    }
     let limits = !["off", "0", "false", "no"].contains(&std::env::var("AEMU_PAIR_LIMITS").unwrap_or_default().trim().to_lowercase().as_str());
     let per_minute: usize = std::env::var("AEMU_PAIR_TRIES_PER_MINUTE").ok().and_then(|given| given.trim().parse().ok()).filter(|given| *given > 0).unwrap_or(TRIES_A_MINUTE);
     let max_misses: u32 = std::env::var("AEMU_PAIR_WRONG_TRIES").ok().and_then(|given| given.trim().parse().ok()).filter(|given| *given > 0).unwrap_or(MAX_MISSES);
@@ -578,8 +727,20 @@ async fn main() {
         per_minute,
         max_misses,
         limits,
+        relay: relay::Relay::new(relay::Limits {
+            rooms: 64,
+            rooms_per_owner: 16,
+            links: 64,
+            links_per_room: 4,
+            bytes_per_second: std::env::var("AEMU_RELAY_KB_PER_SECOND").ok().and_then(|given| given.trim().parse::<u64>().ok()).filter(|given| *given > 0).unwrap_or(2048) * 1024,
+        }),
+        relay_on: std::sync::atomic::AtomicBool::new(core.db.setting("relayOff") != Some(json!(true))),
+        relay_recent: Mutex::new(HashMap::new()),
+        stun_port,
+        stun_host: std::env::var("AEMU_STUN_HOST").unwrap_or_default().trim().to_string(),
     });
-    let app = Router::new().route("/health", get(health)).route("/pair", post(pair)).route("/api/:name", post(api)).with_state(runner);
+    let runner_relay_on = runner.relay_on.load(std::sync::atomic::Ordering::Relaxed);
+    let app = Router::new().route("/health", get(health)).route("/pair", post(pair)).route("/relay", get(relay_ws)).route("/api/:name", post(api)).with_state(runner);
     let listener = match tokio::net::TcpListener::bind(("0.0.0.0", port)).await {
         Ok(found) => found,
         Err(error) => {
@@ -595,6 +756,7 @@ async fn main() {
     } else {
         println!("WARNING: pairing limits are OFF (AEMU_PAIR_LIMITS=off). Wrong tries are not limited and no address is blocked. Use this for testing only.");
     }
+    println!("Relay: {}. Direct-connection checks: {}.", if runner_relay_on { "on" } else { "off (turn it on in AEMU's Monitor)" }, if stun_port == 0 { "off".to_string() } else { format!("UDP port {stun_port}") });
     if by_secret {
         println!("Pairing: with this runner's secret. In AEMU open Settings, Runners, click +, and enter this runner's address and the secret.");
         println!("No pairing code is printed while a secret is set.");

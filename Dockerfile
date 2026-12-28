@@ -14,5 +14,6 @@ USER aemu
 ENV AEMU_HOME=/data AEMU_PORT=4790
 VOLUME /data
 EXPOSE 4790
+EXPOSE 3478/udp
 HEALTHCHECK --interval=30s --timeout=5s --start-period=10s CMD curl -fsS http://127.0.0.1:4790/health || exit 1
 CMD ["aemu-runner"]

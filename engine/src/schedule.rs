@@ -287,7 +287,7 @@ impl Core {
         Ok(json!({ "job": job }))
     }
 
-    async fn runner_copy(&self, repo: &str) -> Result<(), String> {
+    pub(crate) async fn runner_copy(&self, repo: &str) -> Result<(), String> {
         if !self.is_runner() || self.clone_path(repo).is_some() {
             return Ok(());
         }

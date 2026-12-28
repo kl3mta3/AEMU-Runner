@@ -69,10 +69,29 @@ This listens on port 4790 of the machine. Put it behind HTTPS before pairing ove
 
 ## Monitor
 
-Click **Monitor** on a runner in AEMU. It opens a window that shows what is running now, the runner's Scheduled Tasks, recent runs and paired devices. From it you can stop what is running, turn tasks on and off, run or remove them, revoke devices, clear the cache and refresh the secret. Making and editing tasks stays in the Schedule tab.
+Click **Monitor** on a runner in AEMU. It opens a window that shows what is running now, the runner's Scheduled Tasks, recent runs and paired devices. From it you can stop what is running, turn tasks on and off, run or remove them, revoke devices, clear the cache, refresh the secret and turn the relay on or off. Making and editing tasks stays in the Schedule tab.
 
 - **Clear the cache** deletes the runner's own copies of your repositories. Nothing on GitHub is touched. It is refused while something is running.
 - **Refresh the secret** gives the runner a new secret straight away, with no restart. Paired devices stay paired. The runner remembers the new one itself; if you later change `AEMU_SECRET_HASH` in its settings, that value takes over.
+
+## Relay for phones
+
+Every runner is also a relay for AEMU's remote control. When a phone cannot reach a PC directly, both connect out to the runner and it passes their data between them. The data is encrypted between the phone and the PC, so the runner cannot read it.
+
+- **On by default.** Switch it off or on in the Monitor, under Upkeep. Switching it off cuts open links at once.
+- **Only for your own devices.** A PC must be paired with this runner to wait for a phone here. A phone is only let in to meet a PC that is already waiting, under a random 64-character name the two share. Anything else is refused before any data is passed.
+- **Limited.** 16 waiting PCs for each paired device, 4 phones for each PC, a speed cap for each link, a size cap for each message, links closed after 150 seconds of silence, and 60 connection tries a minute for each address. Addresses blocked for wrong pairing tries are blocked here too.
+- **To use it:** in AEMU on the PC, open Settings, Remote control, choose **Private relay** and pick this runner.
+
+**Direct-connection checks.** The runner also answers the small "what is my address" checks (STUN) that let a phone and a PC connect directly. They use UDP port 3478, which is separate from the web port:
+
+- On Coolify, add `3478:3478/udp` under **Ports Mappings**. With plain Docker it is already in `docker-compose.yml`.
+- If the runner's domain goes through a proxy such as Cloudflare, UDP does not pass through it. Set `AEMU_STUN_HOST` to a name or address that points straight at the server.
+- If you skip this, nothing breaks. Phones fall back to other checks, and then to the relay.
+
+## Repositories on the runner
+
+A paired device can ask the runner to clone a repository (`repoClone`), list the ones it holds (`repoList`), and work with them: status, branches, commit, pull, push, merge and the rest. The runner uses its own GitHub sign-in for this.
 
 ## Without a secret
 
@@ -92,6 +111,9 @@ If `AEMU_SECRET_HASH` is not set, the runner prints a pairing code in its log wh
 | `AEMU_PAIR_LIMITS` | Set to `off` to turn the pairing rate limit and address blocking off completely. For testing only; the runner prints a warning when it starts |
 | `AEMU_PAIR_TRIES_PER_MINUTE` | Pairing tries each address gets a minute (default 5). Raise it while testing |
 | `AEMU_PAIR_WRONG_TRIES` | Wrong tries before an address is blocked (default 10). Raise it while testing |
+| `AEMU_STUN_PORT` | UDP port for direct-connection checks (default 3478; 0 turns them off) |
+| `AEMU_STUN_HOST` | Name or address phones are told to use for those checks. Needed when the domain goes through a proxy such as Cloudflare |
+| `AEMU_RELAY_KB_PER_SECOND` | Speed cap for each relayed link, each way (default 2048) |
 | `AEMU_PROXIES` | How many proxies sit in front of the runner (default 1, which fits Coolify). It tells the runner which address in the forwarded list is the real visitor. Use 2 if a service such as Cloudflare is in front of Coolify, and 0 if nothing is in front |
 | `AEMU_EXTRA_CA` | Path to an extra certificate to trust, for networks that inspect HTTPS |
 

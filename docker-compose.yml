@@ -8,11 +8,13 @@ services:
       AEMU_NAME: "${AEMU_NAME:-My AEMU runner}"
       AEMU_SECRET_HASH: "${AEMU_SECRET_HASH:-}"
       AEMU_PROXIES: "${AEMU_PROXIES:-1}"
+      AEMU_STUN_HOST: "${AEMU_STUN_HOST:-}"
       AEMU_PAIR_LIMITS: "${AEMU_PAIR_LIMITS:-on}"
       AEMU_PAIR_TRIES_PER_MINUTE: "${AEMU_PAIR_TRIES_PER_MINUTE:-5}"
       AEMU_PAIR_WRONG_TRIES: "${AEMU_PAIR_WRONG_TRIES:-10}"
     ports:
       - "4790:4790"
+      - "3478:3478/udp"
     volumes:
       - aemu-runner-data:/data
 
