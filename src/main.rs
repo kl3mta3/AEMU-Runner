@@ -74,6 +74,9 @@ struct Runner {
     invites: Mutex<Vec<Invite>>,
     watch: Mutex<HashMap<IpAddr, Seen>>,
     hops: usize,
+    per_minute: usize,
+    max_misses: u32,
+    limits: bool,
 }
 
 type Shared = State<Arc<Runner>>;
@@ -173,6 +176,9 @@ fn client(runner: &Runner, peer: SocketAddr, headers: &HeaderMap) -> IpAddr {
 }
 
 fn gate(runner: &Runner, ip: IpAddr) -> Option<Response> {
+    if !runner.limits {
+        return None;
+    }
     let now = Instant::now();
     let mut watch = runner.watch.lock().unwrap();
     if watch.len() > MAX_WATCHED {
@@ -188,7 +194,7 @@ fn gate(runner: &Runner, ip: IpAddr) -> Option<Response> {
         seen.long = false;
     }
     seen.recent.retain(|at| now.duration_since(*at) < Duration::from_secs(60));
-    if seen.recent.len() >= TRIES_A_MINUTE {
+    if seen.recent.len() >= runner.per_minute {
         return Some(refuse(StatusCode::TOO_MANY_REQUESTS, "Too many pairing tries in a minute. Wait a minute and try again."));
     }
     seen.recent.push(now);
@@ -196,17 +202,21 @@ fn gate(runner: &Runner, ip: IpAddr) -> Option<Response> {
 }
 
 fn miss(runner: &Runner, ip: IpAddr, message: &str) -> Response {
+    if !runner.limits {
+        println!("Wrong pairing try from {ip}: {message}");
+        return refuse(StatusCode::FORBIDDEN, message);
+    }
     let now = Instant::now();
     let mut watch = runner.watch.lock().unwrap();
     let seen = watch.entry(ip).or_default();
     seen.misses += 1;
-    if seen.misses >= MAX_MISSES {
+    if seen.misses >= runner.max_misses {
         seen.misses = 0;
         seen.strikes.retain(|at| now.duration_since(*at) < STRIKE_MEMORY);
         seen.strikes.push(now);
         seen.long = seen.strikes.len() >= 2;
         seen.until = Some(now + if seen.long { LONG_BLOCK } else { SHORT_BLOCK });
-        println!("Pairing is blocked for {ip} for {} after {MAX_MISSES} wrong tries.", if seen.long { "6 hours" } else { "15 minutes" });
+        println!("Pairing is blocked for {ip} for {} after {} wrong tries.", if seen.long { "6 hours" } else { "15 minutes" }, runner.max_misses);
     }
     refuse(StatusCode::FORBIDDEN, message)
 }
@@ -273,8 +283,11 @@ async fn pair(State(runner): Shared, ConnectInfo(peer): ConnectInfo<SocketAddr>,
         let Some(hash) = runner.secret.lock().unwrap().clone() else {
             return refuse(StatusCode::FORBIDDEN, "This runner has no secret set. Add AEMU_SECRET_HASH to its settings and restart it, or pair with the code from its log.");
         };
+        if same(&hash, &secret.to_lowercase()) {
+            return refuse(StatusCode::FORBIDDEN, "The runner was given the secret itself where the hash belongs. In the runner's settings, AEMU_SECRET_HASH must hold the hash: the line AEMU shows under \"The hash\" when you click Generate. Click Generate again, put the new hash on the runner, restart it, then pair.");
+        }
         if !same(&hash, &sha_hex(&secret)) {
-            return miss(&runner, ip, "That secret is not right");
+            return miss(&runner, ip, "That secret is not right. If you are sure of it, check that AEMU_SECRET_HASH on the runner holds the hash that was generated together with this secret.");
         }
         owner = true;
     } else if !key.is_empty() {
@@ -298,7 +311,7 @@ async fn pair(State(runner): Shared, ConnectInfo(peer): ConnectInfo<SocketAddr>,
             let message = if runner.secret.lock().unwrap().is_some() { "Pair with this runner's secret, or with a device key from an AEMU that is already paired." } else { "This runner is not accepting new devices. Restart it to get a new pairing code." };
             return refuse(StatusCode::FORBIDDEN, message);
         };
-        if Instant::now() > open.ends || open.misses >= MAX_MISSES {
+        if Instant::now() > open.ends || (runner.limits && open.misses >= runner.max_misses) {
             *pairing = None;
             return refuse(StatusCode::FORBIDDEN, "The pairing code has expired. Restart the runner to get a new one.");
         }
@@ -549,6 +562,9 @@ async fn main() {
     let preset: String = std::env::var("AEMU_PAIR_CODE").unwrap_or_default().chars().filter(|c| c.is_ascii_alphanumeric()).collect::<String>().to_uppercase();
     let code = if preset.len() >= 8 { preset } else { random_hex(4).to_uppercase() };
     let by_secret = secret.is_some();
+    let limits = !["off", "0", "false", "no"].contains(&std::env::var("AEMU_PAIR_LIMITS").unwrap_or_default().trim().to_lowercase().as_str());
+    let per_minute: usize = std::env::var("AEMU_PAIR_TRIES_PER_MINUTE").ok().and_then(|given| given.trim().parse().ok()).filter(|given| *given > 0).unwrap_or(TRIES_A_MINUTE);
+    let max_misses: u32 = std::env::var("AEMU_PAIR_WRONG_TRIES").ok().and_then(|given| given.trim().parse().ok()).filter(|given| *given > 0).unwrap_or(MAX_MISSES);
     let runner = Arc::new(Runner {
         core: core.clone(),
         id: id.clone(),
@@ -559,6 +575,9 @@ async fn main() {
         invites: Mutex::new(Vec::new()),
         watch: Mutex::new(HashMap::new()),
         hops: std::env::var("AEMU_PROXIES").ok().and_then(|given| given.trim().parse().ok()).unwrap_or(1),
+        per_minute,
+        max_misses,
+        limits,
     });
     let app = Router::new().route("/health", get(health)).route("/pair", post(pair)).route("/api/:name", post(api)).with_state(runner);
     let listener = match tokio::net::TcpListener::bind(("0.0.0.0", port)).await {
@@ -571,6 +590,11 @@ async fn main() {
     println!("AEMU runner \"{name}\" ({id}) is listening on port {port}.");
     println!("Signed in to GitHub: {}.", if core.signed_in() { "yes" } else { "not yet (sign it in from AEMU after pairing)" });
     println!("Paired devices: {}.", core.db.list("device").len());
+    if limits {
+        println!("Pairing limits: {per_minute} tries a minute for each address, blocked after {max_misses} wrong tries.");
+    } else {
+        println!("WARNING: pairing limits are OFF (AEMU_PAIR_LIMITS=off). Wrong tries are not limited and no address is blocked. Use this for testing only.");
+    }
     if by_secret {
         println!("Pairing: with this runner's secret. In AEMU open Settings, Runners, click +, and enter this runner's address and the secret.");
         println!("No pairing code is printed while a secret is set.");
