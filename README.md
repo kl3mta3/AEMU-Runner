@@ -59,7 +59,9 @@ This listens on port 4790 of the machine. Put it behind HTTPS before pairing ove
 
 - **Nobody without the secret or a device key.** Everything except a small health page is refused to a device that is not paired.
 - **The runner only holds the hash of the secret.** Someone who reads the runner's settings cannot turn the hash back into the secret.
-- **Wrong guesses lock pairing.** After 10 wrong secrets or keys, pairing is locked for 15 minutes. Devices that are already paired keep working.
+- **Pairing tries are limited per address.** Each internet address gets 5 pairing tries a minute. After 10 wrong secrets, keys or codes, pairing is blocked for that address for 15 minutes. If the same address does it again within 24 hours, it is blocked for 6 hours.
+- **A block only affects the address that earned it.** Other addresses can still pair, and devices that are already paired keep working, even from a blocked address.
+- **You can lift a block.** The Monitor lists blocked addresses with an **Unblock** button. Restarting the runner also clears them.
 - **A computer paired with the secret is in charge.** It can add devices, remove devices and change the secret.
 - **Other devices get a key.** In AEMU click **Add a device** on the runner. It shows a key that works once and for 15 minutes. On the other device choose **A device key** when adding the runner. A device added this way can use the runner but cannot add or remove devices or change the secret.
 - **Revoking.** **Revoke everywhere** under **Devices you added** removes a device from every runner. If a runner cannot be reached, AEMU keeps the revoke and sends it when the runner is back.
@@ -87,6 +89,7 @@ If `AEMU_SECRET_HASH` is not set, the runner prints a pairing code in its log wh
 | `AEMU_PAIR_CODE` | Only used when no secret is set: your own pairing code, at least 8 letters or numbers |
 | `AEMU_GITHUB_TOKEN` | Sign in with a GitHub token instead of the code from AEMU |
 | `AEMU_VAULT_KEY` | 64 hex characters used to encrypt the runner's stored secrets; without it the runner makes its own key file in its data folder |
+| `AEMU_PROXIES` | How many proxies sit in front of the runner (default 1, which fits Coolify). It tells the runner which address in the forwarded list is the real visitor. Use 2 if a service such as Cloudflare is in front of Coolify, and 0 if nothing is in front |
 | `AEMU_EXTRA_CA` | Path to an extra certificate to trust, for networks that inspect HTTPS |
 
 ## Where the code comes from
