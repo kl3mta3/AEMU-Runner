@@ -2173,7 +2173,7 @@ impl Core {
             }
         }
         let payload = json!({
-            "message": format!("Add AEMU options to {file}"),
+            "message": format!("Add AEMU options to {file} [skip ci]"),
             "content": base64::engine::general_purpose::STANDARD.encode(content),
             "sha": sha,
             "branch": target

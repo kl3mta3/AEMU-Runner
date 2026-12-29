@@ -2,7 +2,74 @@ use crate::core::{fail, random_hex, text, Core, Res};
 use serde_json::{json, Value};
 
 pub const TRIGGERS: [&str; 8] = ["fault", "workflow_error", "repo_error", "build_success", "run_success", "repo_success", "log_on", "tasks"];
-pub const KINDS: [&str; 9] = ["email", "slack", "discord", "teams", "telegram", "ntfy", "pushover", "webhook", "desktop"];
+pub const KINDS: [&str; 11] = ["email", "slack", "discord", "teams", "zoom", "telegram", "ntfy", "pushover", "webhook", "desktop", "device"];
+
+pub type Pusher = Box<dyn Fn(String, String, String, String) + Send + Sync>;
+pub static PUSHER: std::sync::OnceLock<Pusher> = std::sync::OnceLock::new();
+
+struct Ntfy {
+    msgs: Vec<Value>,
+    tx: tokio::sync::broadcast::Sender<Value>,
+    base: String,
+    upstream: String,
+}
+
+fn ntfy() -> std::sync::MutexGuard<'static, Ntfy> {
+    static NTFY: std::sync::OnceLock<std::sync::Mutex<Ntfy>> = std::sync::OnceLock::new();
+    NTFY.get_or_init(|| std::sync::Mutex::new(Ntfy { msgs: Vec::new(), tx: tokio::sync::broadcast::channel(256).0, base: String::new(), upstream: String::new() })).lock().unwrap()
+}
+
+fn ntfy_topic(topic: &str) -> bool {
+    !topic.is_empty() && topic.len() <= 64 && topic.chars().all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-') && !["api", "hook", "v1", "pair", "relay", "health"].contains(&topic)
+}
+
+pub fn ntfy_setup(base: &str, upstream: &str) {
+    let mut state = ntfy();
+    state.base = base.trim_end_matches('/').to_string();
+    state.upstream = upstream.trim_end_matches('/').to_string();
+}
+
+pub fn ntfy_note(event: &str, topics: &str) -> Value {
+    json!({ "id": random_hex(6), "time": chrono::Utc::now().timestamp(), "event": event, "topic": topics })
+}
+
+pub fn ntfy_known(core: &Core, topic: &str) -> bool {
+    ntfy_topic(topic) && core.db.get("ntfytopic", topic).is_some()
+}
+
+pub fn ntfy_listen() -> tokio::sync::broadcast::Receiver<Value> {
+    ntfy().tx.subscribe()
+}
+
+pub fn ntfy_cached(topics: &[String], since: &str, poll: bool) -> Vec<Value> {
+    let state = ntfy();
+    let mine: Vec<&Value> = state.msgs.iter().filter(|found| topics.iter().any(|topic| found["topic"] == topic.as_str())).collect();
+    let now = chrono::Utc::now().timestamp();
+    let after = |from: i64| mine.iter().filter(|found| found["time"].as_i64().unwrap_or(0) >= from).map(|found| (*found).clone()).collect::<Vec<_>>();
+    let all = || mine.iter().map(|found| (*found).clone()).collect::<Vec<_>>();
+    let since = since.trim();
+    let (digits, unit) = since.split_at(since.find(|c: char| !c.is_ascii_digit()).unwrap_or(since.len()));
+    match since {
+        "" if poll => all(),
+        "" | "none" => Vec::new(),
+        "all" => all(),
+        "latest" => mine.last().map(|found| vec![(*found).clone()]).unwrap_or_default(),
+        _ if !digits.is_empty() && unit.is_empty() && digits.len() >= 9 => after(digits.parse().unwrap_or(0)),
+        _ if !digits.is_empty() && ["s", "m", "h", "d"].contains(&unit) => {
+            let scale = match unit {
+                "s" => 1,
+                "m" => 60,
+                "h" => 3600,
+                _ => 86_400,
+            };
+            after(now - digits.parse::<i64>().unwrap_or(0).saturating_mul(scale))
+        }
+        id => match mine.iter().position(|found| found["id"] == id) {
+            Some(at) => mine[at + 1..].iter().map(|found| (*found).clone()).collect(),
+            None => all(),
+        },
+    }
+}
 
 fn web(address: &str) -> Result<String, String> {
     let address = address.trim();
@@ -185,6 +252,15 @@ pub async fn send(http: &reqwest::Client, dest: &Value, secret: Option<String>, 
             post(http, http.post(web(&need("webhook address")?)?).json(&json!({ "content": content }))).await
         }
         "teams" => post(http, http.post(web(&need("webhook address")?)?).json(&json!({ "text": format!("**{title}**\n\n{body}") }))).await,
+        "zoom" => {
+            let address = web(&need("endpoint address")?)?;
+            let token = extra.filter(|value| !value.trim().is_empty()).ok_or_else(|| "Enter the verification token first".to_string())?;
+            let mut found = reqwest::Url::parse(&address).map_err(|_| "That is not a valid Zoom endpoint address".to_string())?;
+            if !found.query_pairs().any(|(name, _)| name == "format") {
+                found.query_pairs_mut().append_pair("format", "message");
+            }
+            post(http, http.post(found).header("Authorization", token.trim()).header("Content-Type", "application/json").body(both)).await
+        }
         "telegram" => {
             let token = need("bot token")?;
             let chat = text(dest, "chat");
@@ -197,7 +273,8 @@ pub async fn send(http: &reqwest::Client, dest: &Value, secret: Option<String>, 
             post(http, http.post(format!("https://api.telegram.org/bot{token}/sendMessage")).json(&json!({ "chat_id": chat, "text": both }))).await
         }
         "ntfy" => {
-            let server = if text(dest, "server").is_empty() { "https://ntfy.sh".to_string() } else { web(text(dest, "server"))? };
+            let own = text(dest, "via") == "custom" || (text(dest, "via").is_empty() && !text(dest, "server").is_empty());
+            let server = if own { web(text(dest, "server"))? } else { "https://ntfy.sh".to_string() };
             let topic = text(dest, "topic");
             if topic.is_empty() || !topic.chars().all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-') {
                 return Err("Enter the topic: letters, numbers, - and _ only".into());
@@ -229,7 +306,7 @@ pub async fn send(http: &reqwest::Client, dest: &Value, secret: Option<String>, 
             }
             post(http, request).await
         }
-        "desktop" => Ok(()),
+        "desktop" | "device" => Ok(()),
         _ => Err("That kind of notification is not known".into()),
     }
 }
@@ -239,6 +316,9 @@ fn public(dest: &Value, core: &Core) -> Value {
     let id = text(dest, "id").to_string();
     shown["hasSecret"] = json!(core.store.load(&format!("notify.{id}")).is_some());
     shown["hasExtra"] = json!(core.store.load(&format!("notify.{id}.extra")).is_some());
+    if text(dest, "type") == "ntfy" && text(dest, "via").is_empty() {
+        shown["via"] = json!(if text(dest, "server").is_empty() { "public" } else { "custom" });
+    }
     shown
 }
 
@@ -268,7 +348,7 @@ impl Core {
             triggers.insert(trigger.into(), json!(given["triggers"][trigger].as_bool().unwrap_or(false)));
         }
         kept.insert("triggers".into(), Value::Object(triggers));
-        for field in ["host", "port", "security", "user", "from", "to", "chat", "server", "topic", "method"] {
+        for field in ["host", "port", "security", "user", "from", "to", "chat", "server", "topic", "method", "via", "device"] {
             let value: String = match &given[field] {
                 Value::Number(number) => number.to_string(),
                 _ => text(&given, field).chars().take(300).collect(),
@@ -312,9 +392,80 @@ impl Core {
                 None => Err("Desktop notices are not available in this copy of AEMU".into()),
             };
         }
+        if text(&dest, "type") == "device" {
+            let phone = text(&dest, "device");
+            if self.is_runner() || self.db.get("phone", phone).is_none() {
+                return Err("The paired device this notification goes to was removed. Choose another one in Settings, Notifications.".into());
+            }
+            let note = random_hex(8);
+            self.db.put("pnote", &note, &json!({ "id": note, "phone": phone, "title": title, "body": body, "trigger": trigger, "at": chrono::Utc::now().timestamp_millis() })).map_err(|error| error.message)?;
+            let mut held: Vec<Value> = self.db.list("pnote").into_iter().filter(|each| text(each, "phone") == phone).collect();
+            held.sort_by_key(|each| each["at"].as_i64().unwrap_or(0));
+            while held.len() > 100 {
+                let _ = self.db.remove("pnote", text(&held.remove(0), "id"));
+            }
+            if let Some(push) = PUSHER.get() {
+                push(phone.to_string(), note, title.to_string(), body.to_string());
+            }
+            return Ok(());
+        }
+        if text(&dest, "type") == "ntfy" {
+            if let Some(runner) = text(&dest, "via").strip_prefix("runner:") {
+                let sent = json!({ "topic": text(&dest, "topic"), "title": title, "message": body });
+                return if self.is_runner() { self.ntfy_op("ntfyPublish", &sent).await } else { self.runner_call(runner, "ntfyPublish", sent).await }.map(|_| ()).map_err(|error| error.message);
+            }
+        }
         let secret = self.store.load(&format!("notify.{id}"));
         let extra = self.store.load(&format!("notify.{id}.extra"));
         send(&self.http, &dest, secret, extra, trigger, title, body).await
+    }
+
+    pub(crate) async fn notify_saved(&self, body: &Value) -> Res {
+        let saved = self.notify_save(body)?;
+        if text(&saved, "type") == "ntfy" && !self.is_runner() {
+            if let Some(runner) = text(&saved, "via").strip_prefix("runner:") {
+                self.runner_call(runner, "ntfyTopic", json!({ "topic": text(&saved, "topic") })).await.map_err(|error| fail(format!("Saved, but the runner could not be told about the topic: {}", error.message)))?;
+            }
+        }
+        Ok(saved)
+    }
+
+    pub(crate) async fn ntfy_op(&self, name: &str, body: &Value) -> Res {
+        let topic = text(body, "topic");
+        if !ntfy_topic(topic) {
+            return Err(fail("The topic may only have letters, numbers, - and _, and at most 64 of them"));
+        }
+        if self.db.get("ntfytopic", topic).is_none() {
+            if self.db.list("ntfytopic").len() >= 200 {
+                return Err(fail("This runner already has 200 topics"));
+            }
+            self.db.put("ntfytopic", topic, &json!({ "id": topic, "at": chrono::Utc::now().timestamp_millis() }))?;
+        }
+        if name != "ntfyPublish" {
+            return Ok(json!({ "topic": topic }));
+        }
+        let now = chrono::Utc::now().timestamp();
+        let id = random_hex(6);
+        let title: String = text(body, "title").replace(['\r', '\n'], " ").chars().take(250).collect();
+        let message: String = text(body, "message").chars().take(4000).collect();
+        let made = json!({ "id": id, "time": now, "expires": now + 43_200, "event": "message", "topic": topic, "title": title, "message": message, "priority": 3 });
+        let forward = {
+            let mut state = ntfy();
+            state.msgs.retain(|found| found["expires"].as_i64().unwrap_or(0) > now);
+            if state.msgs.len() >= 500 {
+                state.msgs.remove(0);
+            }
+            state.msgs.push(made.clone());
+            let _ = state.tx.send(made.clone());
+            (!state.base.is_empty() && !state.upstream.is_empty()).then(|| format!("{}/{}", state.upstream, crate::core::sha_hex(&format!("{}/{topic}", state.base))))
+        };
+        if let Some(address) = forward {
+            let http = self.http.clone();
+            tokio::spawn(async move {
+                let _ = http.post(address).header("X-Poll-ID", id).header("User-Agent", "aemu-runner").timeout(std::time::Duration::from_secs(10)).body("").send().await;
+            });
+        }
+        Ok(made)
     }
 
     pub(crate) async fn notify_test(&self, body: &Value) -> Res {

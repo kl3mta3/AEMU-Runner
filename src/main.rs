@@ -34,8 +34,8 @@ const OPS: [&str; 26] = [
     "state", "loginDevice", "devicePoll", "logout", "taskList", "taskSave", "taskDelete", "taskCopy", "taskRun", "taskStop", "savedList", "notifyList", "notifySave",
     "notifyDelete", "notifyTest", "historyList", "statsList", "settingsGet", "settingsSet", "deviceList", "deviceRevoke", "deviceForget", "jobStart", "jobStatus", "jobStop", "about",
 ];
-const OWN_OPS: [&str; 12] = ["monitor", "cacheInfo", "cacheClear", "deviceInvite", "deviceRevokeTag", "secretSet", "blockClear", "relaySet", "repoList", "repoClone", "turnPass", "turnSet"];
-const OWNER_ONLY: [&str; 7] = ["deviceInvite", "deviceRevoke", "deviceRevokeTag", "secretSet", "blockClear", "relaySet", "turnSet"];
+const OWN_OPS: [&str; 17] = ["ntfyPublish", "ntfyTopic", "hookKeyPut", "hookKeyDrop", "taskPass", "monitor", "cacheInfo", "cacheClear", "deviceInvite", "deviceRevokeTag", "secretSet", "blockClear", "relaySet", "repoList", "repoClone", "turnPass", "turnSet"];
+const OWNER_ONLY: [&str; 9] = ["hookKeyPut", "hookKeyDrop", "deviceInvite", "deviceRevoke", "deviceRevokeTag", "secretSet", "blockClear", "relaySet", "turnSet"];
 const PASS_MINUTES: u64 = 45;
 const GIT_OPS: [&str; 24] = [
     "gitStatus", "gitDiff", "gitHistory", "gitCommitDiff", "gitCommit", "gitUndo", "gitPush", "gitPull", "gitFetch", "gitCheckout", "gitUnstash", "gitBranchNew", "gitBranchRename",
@@ -497,6 +497,119 @@ fn drop_device(runner: &Runner, id: &str) {
     let _ = runner.core.db.remove("device", id);
 }
 
+struct Feed {
+    first: std::collections::VecDeque<Value>,
+    rx: tokio::sync::broadcast::Receiver<Value>,
+    tick: tokio::time::Interval,
+    topics: Vec<String>,
+    joined: String,
+}
+
+impl Feed {
+    async fn next(&mut self) -> Option<Value> {
+        loop {
+            if let Some(found) = self.first.pop_front() {
+                return Some(found);
+            }
+            tokio::select! {
+                got = self.rx.recv() => match got {
+                    Ok(found) if self.topics.iter().any(|topic| found["topic"] == topic.as_str()) => self.first.push_back(found),
+                    Ok(_) | Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {}
+                    Err(_) => return None,
+                },
+                _ = self.tick.tick() => self.first.push_back(notify::ntfy_note("keepalive", &self.joined)),
+            }
+        }
+    }
+}
+
+async fn ntfy_ws(mut socket: WebSocket, mut feed: Feed) {
+    loop {
+        tokio::select! {
+            found = feed.next() => match found {
+                Some(found) => {
+                    if socket.send(axum::extract::ws::Message::Text(found.to_string())).await.is_err() {
+                        break;
+                    }
+                }
+                None => break,
+            },
+            got = socket.recv() => match got {
+                Some(Ok(axum::extract::ws::Message::Close(_))) | Some(Err(_)) | None => break,
+                Some(Ok(_)) => {}
+            },
+        }
+    }
+}
+
+async fn ntfy(
+    State(runner): Shared,
+    Path((given, kind)): Path<(String, String)>,
+    axum::extract::Query(query): axum::extract::Query<HashMap<String, String>>,
+    headers: HeaderMap,
+    ws: Option<WebSocketUpgrade>,
+) -> Response {
+    if !secure(&headers) {
+        return refuse(StatusCode::BAD_REQUEST, "Use https:// to reach this runner");
+    }
+    let topics: Vec<String> = given.split(',').map(String::from).collect();
+    if !["json", "sse", "ws"].contains(&kind.as_str()) || topics.len() > 20 || !topics.iter().all(|topic| notify::ntfy_known(&runner.core, topic)) {
+        return answer(StatusCode::NOT_FOUND, json!({ "code": 40401, "http": 404, "error": "page not found" }));
+    }
+    let asked = |names: [&str; 3]| -> String {
+        names.iter().find_map(|name| query.get(*name).cloned().or_else(|| headers.get(format!("x-{name}")).and_then(|value| value.to_str().ok()).map(String::from))).unwrap_or_default()
+    };
+    let poll = ["1", "true", "yes"].contains(&asked(["poll", "po", "poll"]).as_str());
+    let since = asked(["since", "si", "since"]);
+    let cached = notify::ntfy_cached(&topics, &since, poll);
+    if poll {
+        let body: String = cached.iter().map(|found| if kind == "sse" { format!("data: {found}\n\n") } else { format!("{found}\n") }).collect();
+        return (StatusCode::OK, [("content-type", if kind == "sse" { "text/event-stream; charset=utf-8" } else { "application/x-ndjson; charset=utf-8" }), ("cache-control", "no-store")], body).into_response();
+    }
+    let mut first: std::collections::VecDeque<Value> = std::collections::VecDeque::new();
+    first.push_back(notify::ntfy_note("open", &given));
+    first.extend(cached);
+    let wait = Duration::from_secs(45);
+    let feed = Feed { first, rx: notify::ntfy_listen(), tick: tokio::time::interval_at(tokio::time::Instant::now() + wait, wait), topics, joined: given };
+    if kind == "ws" {
+        return match ws {
+            Some(upgrade) => upgrade.on_upgrade(move |socket| ntfy_ws(socket, feed)),
+            None => refuse(StatusCode::BAD_REQUEST, "This address is for WebSocket connections"),
+        };
+    }
+    let sse = kind == "sse";
+    let stream = futures_util::stream::unfold(feed, move |mut feed| async move {
+        let found = feed.next().await?;
+        let line = match (sse, found["event"].as_str()) {
+            (true, Some("message")) => format!("data: {found}\n\n"),
+            (true, Some(event)) => format!("event: {event}\ndata: {found}\n\n"),
+            _ => format!("{found}\n"),
+        };
+        Some((Ok::<String, std::convert::Infallible>(line), feed))
+    });
+    (StatusCode::OK, [("content-type", if sse { "text/event-stream; charset=utf-8" } else { "application/x-ndjson; charset=utf-8" }), ("cache-control", "no-store"), ("x-accel-buffering", "no")], axum::body::Body::from_stream(stream)).into_response()
+}
+
+async fn hook(State(runner): Shared, ConnectInfo(peer): ConnectInfo<SocketAddr>, method: axum::http::Method, uri: axum::http::Uri, headers: HeaderMap, body: Bytes) -> Response {
+    if !secure(&headers) {
+        return refuse(StatusCode::BAD_REQUEST, "Use https:// to reach this runner");
+    }
+    let header = |name: &str| headers.get(name).and_then(|value| value.to_str().ok()).unwrap_or("").to_string();
+    let bearer = header("authorization");
+    let key = if header("x-aemu-key").is_empty() { bearer.strip_prefix("Bearer ").unwrap_or("").to_string() } else { header("x-aemu-key") };
+    let ask = schedule::HookAsk {
+        method: method.to_string(),
+        path: uri.path().strip_prefix("/hook").unwrap_or("").to_string(),
+        key,
+        signature: header("x-hub-signature-256"),
+        event: header("x-github-event"),
+        body: body.to_vec(),
+        from: client(&runner, peer, &headers).to_string(),
+    };
+    let (status, found) = schedule::hook_http(&runner.core, ask).await;
+    answer(StatusCode::from_u16(status).unwrap_or(StatusCode::BAD_REQUEST), found)
+}
+
 async fn api(State(runner): Shared, headers: HeaderMap, Path(name): Path<String>, body: Bytes) -> Response {
     if !secure(&headers) {
         return refuse(StatusCode::BAD_REQUEST, "Use https:// to reach this runner");
@@ -851,6 +964,8 @@ async fn main() {
     let runner_relay_on = runner.relay_on.load(std::sync::atomic::Ordering::Relaxed);
     let hops_now = runner.hops.load(std::sync::atomic::Ordering::Relaxed);
     let hops_fixed = std::env::var("AEMU_PROXIES").map(|given| given.trim().parse::<usize>().is_ok()).unwrap_or(false);
+    let upstream = std::env::var("AEMU_NTFY_UPSTREAM").unwrap_or_else(|_| "https://ntfy.sh".to_string());
+    notify::ntfy_setup(public_address().as_deref().unwrap_or(""), if ["off", "none", "0", ""].contains(&upstream.trim()) { "" } else { upstream.trim() });
     let hops_said = match (hops_fixed, public_address()) {
         (true, _) => format!("Proxies in front of this runner: {hops_now} (set by AEMU_PROXIES)."),
         (false, Some(address)) => {
@@ -860,7 +975,7 @@ async fn main() {
         }
         (false, None) => format!("Proxies in front of this runner: assuming {hops_now}. Set AEMU_PUBLIC_URL to this runner's public address to have it measured, or AEMU_PROXIES to fix it by hand."),
     };
-    let app = Router::new().route("/health", get(health)).route("/pair", post(pair)).route("/relay", get(relay_ws)).route("/api/:name", post(api)).with_state(runner);
+    let app = Router::new().route("/health", get(health)).route("/pair", post(pair)).route("/relay", get(relay_ws)).route("/api/:name", post(api)).route("/v1/health", get(|| async { answer(StatusCode::OK, json!({ "healthy": true })) })).route("/:topics/:kind", get(ntfy)).route("/hook", axum::routing::any(hook)).route("/hook/*rest", axum::routing::any(hook)).with_state(runner);
     let listener = match tokio::net::TcpListener::bind(("0.0.0.0", port)).await {
         Ok(found) => found,
         Err(error) => {

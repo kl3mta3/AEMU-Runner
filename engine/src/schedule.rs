@@ -2,9 +2,10 @@ use crate::core::{fail, home, items, need_repo, notepad_plus, random_hex, text, 
 use chrono::{DateTime, Datelike, Duration, Local, NaiveDate, NaiveDateTime, NaiveTime, TimeZone, Timelike};
 use reqwest::Method;
 use serde_json::{json, Value};
-use std::sync::Arc;
+use std::collections::{HashMap, HashSet};
+use std::sync::{Arc, Mutex, OnceLock};
 
-const EVENT_KINDS: [&str; 7] = ["session", "repo", "script", "wait", "saved", "notify", "runner"];
+const EVENT_KINDS: [&str; 9] = ["session", "repo", "script", "wait", "saved", "notify", "runner", "hook", "hookout"];
 const SETTINGS: [(&str, &str); 8] = [
     ("missed", "\"skip\""),
     ("editor", "\"default\""),
@@ -17,7 +18,7 @@ const SETTINGS: [(&str, &str); 8] = [
 ];
 
 pub fn owns(name: &str) -> bool {
-    ["task", "saved", "notify", "settings", "device", "history", "stats", "script", "job"].iter().any(|prefix| name.starts_with(prefix))
+    ["task", "saved", "notify", "settings", "device", "history", "stats", "script", "job", "hook", "ntfy"].iter().any(|prefix| name.starts_with(prefix))
 }
 
 fn stamp() -> i64 {
@@ -66,6 +67,9 @@ fn wall_date(task: &Value, at: DateTime<Local>) -> NaiveDate {
 }
 
 pub fn next_after(task: &Value, after: DateTime<Local>) -> Option<i64> {
+    if task["timed"] == false {
+        return None;
+    }
     let start = parse_when(text(task, "when"))?;
     let mut day = start.date().max(wall_date(task, after));
     for _ in 0..800 {
@@ -173,6 +177,8 @@ fn event_label(event: &Value) -> String {
         "notify" => "Notify".to_string(),
         "saved" => "Saved Event".to_string(),
         "runner" => "Runner".to_string(),
+        "hook" => "Webhook: wait for a call".to_string(),
+        "hookout" => "Webhook: call another system".to_string(),
         other => other.to_string(),
     }
 }
@@ -184,7 +190,16 @@ fn script_folder() -> std::path::PathBuf {
 impl Core {
     pub(crate) async fn extra(&self, name: &str, body: &Value) -> Res {
         match name {
-            "taskList" => Ok(json!({ "tasks": self.db.list("task"), "running": self.running() })),
+            "taskList" => {
+                let waiting: Vec<Value> = hooks().waiting.values().map(|held| json!({ "task": held["task"], "label": held["label"], "since": held["since"], "until": held["until"] })).collect();
+                Ok(json!({ "tasks": self.db.list("task"), "running": self.running(), "waiting": waiting }))
+            }
+            "taskPass" => {
+                hooks().pass.insert(text(body, "id").to_string());
+                Ok(json!({}))
+            }
+            name if name.starts_with("hook") => self.hook_op(name, body).await,
+            "ntfyPublish" | "ntfyTopic" => self.ntfy_op(name, body).await,
             "taskSave" => self.task_save(body),
             "taskDelete" => {
                 self.db.remove("task", text(body, "id"))?;
@@ -212,7 +227,7 @@ impl Core {
             "savedExport" => self.saved_export(body).await,
             "savedImport" => self.saved_import().await,
             "notifyList" => Ok(self.notify_list()),
-            "notifySave" => self.notify_save(body),
+            "notifySave" => self.notify_saved(body).await,
             "notifyDelete" => self.notify_delete(body),
             "notifyTest" => self.notify_test(body).await,
             "settingsGet" => Ok(self.settings()),
@@ -319,9 +334,18 @@ impl Core {
             return Err(fail("Give the task a name"));
         }
         let when = text(&given, "when");
-        if parse_when(when).is_none() {
+        let timed = given["timed"] != false;
+        if timed && parse_when(when).is_none() {
             return Err(fail("Pick the date and time for the task"));
         }
+        let watch = &given["watch"];
+        let watch = json!({
+            "on": watch["on"] == true,
+            "what": if WATCH_KINDS.contains(&text(watch, "what")) { text(watch, "what") } else { "push" },
+            "branch": if crate::core::branch_ok(text(watch, "branch")) { text(watch, "branch") } else { "" },
+            "workflow": text(watch, "workflow").chars().filter(|c| c.is_ascii_alphanumeric() || "._-".contains(*c)).take(100).collect::<String>(),
+            "result": if ["success", "failure"].contains(&text(watch, "result")) { text(watch, "result") } else { "any" }
+        });
         let repeat_on = given["repeat"]["on"] == true;
         let kind = text(&given["repeat"], "kind");
         let days: Vec<u64> = items(&given["repeat"], "days").iter().filter_map(Value::as_u64).filter(|day| *day < 7).collect();
@@ -347,6 +371,8 @@ impl Core {
             "repo": repo,
             "branch": text(&given, "branch"),
             "when": when,
+            "timed": timed,
+            "watch": watch,
             "zone": if text(&given, "zone").parse::<chrono_tz::Tz>().is_ok() { text(&given, "zone") } else { "" },
             "repeat": { "on": repeat_on, "kind": if repeat_on { kind } else { "" }, "days": days },
             "enabled": given["enabled"].as_bool().unwrap_or(true),
@@ -794,6 +820,11 @@ impl Core {
         if let Some(folder) = folder {
             command.current_dir(folder);
         }
+        if let Some(given) = event["env"].as_object() {
+            for (name, value) in given {
+                command.env(name, value.as_str().unwrap_or(""));
+            }
+        }
         command
             .env("AEMU_REPO", text(task, "repo"))
             .env("AEMU_BRANCH", text(task, "branch"))
@@ -855,6 +886,8 @@ impl Core {
                 }
             }
             "runner" => self.runner_event(task, event).await,
+            "hookout" => self.hook_out(task, event).await,
+            "hook" => Err("A webhook wait only works at the top level of a task, not inside a runner block or a Saved Event.".into()),
             "notify" => {
                 let message = text(event, "text");
                 if message.is_empty() {
@@ -877,6 +910,7 @@ pub async fn run_task(core: Arc<Core>, task: Value, reason: String) {
     let stop = format!("stop:{id}");
     core.busy.lock().unwrap().remove(&stop);
     let began = stamp();
+    let scripts = items(&task, "events").iter().any(|each| text(each, "type") == "hook" && each["scripts"] == true);
     let mut steps: Vec<Value> = Vec::new();
     let mut good = true;
     let mut summary = String::new();
@@ -884,7 +918,7 @@ pub async fn run_task(core: Arc<Core>, task: Value, reason: String) {
         good = false;
         summary = "AEMU is not signed in to GitHub, so the task did not run.".to_string();
     } else {
-        for given in items(&task, "events") {
+        for (index, given) in items(&task, "events").into_iter().enumerate() {
             if core.busy.lock().unwrap().contains(&stop) {
                 good = false;
                 summary = "Stopped by hand.".to_string();
@@ -913,8 +947,9 @@ pub async fn run_task(core: Arc<Core>, task: Value, reason: String) {
             } else {
                 given.clone()
             };
+            let event = hook_fill(&id, event, scripts);
             let started = stamp();
-            let outcome = core.run_event(&task, &event).await;
+            let outcome = if text(&given, "type") == "hook" { hook_wait(&core, &task, &event, index, began).await } else { core.run_event(&task, &event).await };
             let label = event_label(&event);
             match outcome {
                 Ok(said) => {
@@ -950,9 +985,805 @@ pub async fn run_task(core: Arc<Core>, task: Value, reason: String) {
         core.fire("fault", "Scheduled Task failed", &format!("{name} ({repo}): {summary}"));
         core.tray_note("AEMU: Scheduled Task failed", &format!("{name}: {summary}"));
     }
+    {
+        let mut state = hooks();
+        state.values.remove(&id);
+        state.waiting.remove(&id);
+        state.pass.remove(&id);
+    }
     let mut busy = core.busy.lock().unwrap();
     busy.remove(&id);
     busy.remove(&stop);
+}
+
+pub struct HookAsk {
+    pub method: String,
+    pub path: String,
+    pub key: String,
+    pub signature: String,
+    pub event: String,
+    pub body: Vec<u8>,
+    pub from: String,
+}
+
+struct HookCall {
+    seq: u64,
+    at: i64,
+    name: String,
+    key: String,
+    github: bool,
+    repo: String,
+    branch: String,
+    values: serde_json::Map<String, Value>,
+}
+
+#[derive(Default)]
+struct Hooks {
+    seq: u64,
+    calls: Vec<HookCall>,
+    runs: HashMap<String, Value>,
+    values: HashMap<String, serde_json::Map<String, Value>>,
+    waiting: HashMap<String, Value>,
+    pass: HashSet<String>,
+    misses: HashMap<String, (u32, i64)>,
+    watching: HashSet<String>,
+}
+
+fn hooks() -> std::sync::MutexGuard<'static, Hooks> {
+    static HOOKS: OnceLock<Mutex<Hooks>> = OnceLock::new();
+    HOOKS.get_or_init(|| Mutex::new(Hooks::default())).lock().unwrap()
+}
+
+const HOOK_MISSES: u32 = 10;
+const HOOK_BLOCK_MS: i64 = 15 * 60_000;
+const WATCH_KINDS: [&str; 6] = ["push", "release", "tag", "pr_opened", "pr_merged", "run_done"];
+
+fn hex(bytes: &[u8]) -> String {
+    bytes.iter().map(|byte| format!("{byte:02x}")).collect()
+}
+
+fn hmac_sha256(key: &[u8], message: &[u8]) -> Vec<u8> {
+    use sha2::{Digest, Sha256};
+    let mut block = [0u8; 64];
+    if key.len() > 64 {
+        block[..32].copy_from_slice(&Sha256::digest(key));
+    } else {
+        block[..key.len()].copy_from_slice(key);
+    }
+    let mut inner = Sha256::new();
+    inner.update(block.iter().map(|byte| byte ^ 0x36).collect::<Vec<u8>>());
+    inner.update(message);
+    let mut outer = Sha256::new();
+    outer.update(block.iter().map(|byte| byte ^ 0x5c).collect::<Vec<u8>>());
+    outer.update(inner.finalize());
+    outer.finalize().to_vec()
+}
+
+fn same_text(left: &str, right: &str) -> bool {
+    left.len() == right.len() && left.bytes().zip(right.bytes()).fold(0u8, |sum, (a, b)| sum | (a ^ b)) == 0
+}
+
+fn hook_names(given: &Value) -> Vec<String> {
+    let list: Vec<String> = match given {
+        Value::String(typed) => typed.split(',').map(|part| part.trim().to_string()).collect(),
+        Value::Array(list) => list.iter().filter_map(|each| each.as_str().map(|part| part.trim().to_string())).collect(),
+        _ => Vec::new(),
+    };
+    list.into_iter().filter(|name| !name.is_empty() && name.len() <= 80).take(50).collect()
+}
+
+fn hook_plain(given: &Value) -> Option<String> {
+    let found = match given {
+        Value::String(typed) => typed.clone(),
+        Value::Number(number) => number.to_string(),
+        Value::Bool(flag) => flag.to_string(),
+        _ => return None,
+    };
+    Some(found.chars().take(2000).collect())
+}
+
+fn hook_reach(key: &Value, task: &Value) -> bool {
+    if key["tasks"] == "all" {
+        return true;
+    }
+    hook_names(&key["tasks"]).iter().any(|name| name == text(task, "id") || name.eq_ignore_ascii_case(text(task, "name")))
+}
+
+fn hook_match(core: &Core, task: &Value, node: &Value, call: &HookCall) -> bool {
+    let Some(key) = core.db.get("hookkey", &call.key) else { return false };
+    if !hook_reach(&key, task) {
+        return false;
+    }
+    let allowed = hook_names(&node["keys"]);
+    if !allowed.is_empty() && !allowed.contains(&call.key) {
+        return false;
+    }
+    match text(node, "listen") {
+        "name" => !call.github && call.name.eq_ignore_ascii_case(text(node, "name")),
+        "github" => {
+            let event = text(node, "ghEvent");
+            let branch = text(node, "ghBranch");
+            call.github
+                && (event.is_empty() || event == "any" || event == call.name)
+                && (branch.is_empty() || branch == call.branch)
+                && (node["anyRepo"] == true || call.repo.eq_ignore_ascii_case(text(task, "repo")))
+        }
+        _ => true,
+    }
+}
+
+fn hook_accept(node: &Value, call: &HookCall) -> serde_json::Map<String, Value> {
+    if call.github {
+        return call.values.clone();
+    }
+    let wanted = hook_names(&node["accept"]);
+    call.values.iter().filter(|(name, _)| wanted.iter().any(|each| each == *name)).map(|(name, value)| (name.clone(), value.clone())).collect()
+}
+
+fn hook_given(body: &Value) -> serde_json::Map<String, Value> {
+    let mut found = serde_json::Map::new();
+    if let Some(given) = body["values"].as_object() {
+        for (name, value) in given.iter().take(50) {
+            let fine = !name.is_empty() && name.len() <= 40 && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-');
+            if let (true, Some(plain)) = (fine, hook_plain(value)) {
+                found.insert(name.clone(), json!(plain));
+            }
+        }
+    }
+    found
+}
+
+fn hook_fill_text(given: &str, values: &serde_json::Map<String, Value>) -> String {
+    let mut made = given.to_string();
+    for (name, value) in values {
+        let with = value.as_str().unwrap_or("");
+        made = made.replace(&format!("{{{{{name}}}}}"), with).replace(&format!("{{{{ {name} }}}}"), with);
+    }
+    made
+}
+
+fn hook_fill(task: &str, mut event: Value, scripts: bool) -> Value {
+    let Some(values) = hooks().values.get(task).cloned().filter(|values| !values.is_empty()) else { return event };
+    let fields: &[&str] = match text(&event, "type") {
+        "notify" => &["text"],
+        "hookout" => &["message", "body"],
+        _ => &[],
+    };
+    for field in fields {
+        if let Some(found) = event[*field].as_str().map(|found| hook_fill_text(found, &values)) {
+            event[*field] = json!(found);
+        }
+    }
+    if text(&event, "type") == "session" {
+        if let Some(inputs) = event["inputs"].as_object_mut() {
+            for (_, value) in inputs.iter_mut() {
+                if let Some(found) = value.as_str().map(|found| hook_fill_text(found, &values)) {
+                    *value = json!(found);
+                }
+            }
+        }
+    }
+    if text(&event, "type") == "script" && scripts {
+        let env: serde_json::Map<String, Value> = values
+            .iter()
+            .map(|(name, value)| (format!("AEMU_VALUE_{}", name.to_uppercase().replace('-', "_")), value.clone()))
+            .collect();
+        event["env"] = Value::Object(env);
+    }
+    event
+}
+
+fn hook_spawn(core: &Arc<Core>, task: Value, reason: String, values: serde_json::Map<String, Value>) -> Option<String> {
+    let id = text(&task, "id").to_string();
+    if !core.busy.lock().unwrap().insert(id.clone()) {
+        return None;
+    }
+    let run = random_hex(8);
+    {
+        let mut state = hooks();
+        if state.runs.len() > 300 {
+            state.runs.retain(|_, found| found["state"] != "done");
+        }
+        state.runs.insert(run.clone(), json!({ "run": run, "task": id, "name": text(&task, "name"), "state": "running", "began": stamp() }));
+        state.values.insert(id.clone(), values);
+    }
+    let (me, made) = (core.clone(), run.clone());
+    tokio::spawn(async move {
+        run_task(me.clone(), task, reason).await;
+        let last = me.db.history(&id, 1).into_iter().next().unwrap_or(Value::Null);
+        if let Some(found) = hooks().runs.get_mut(&made) {
+            found["state"] = json!("done");
+            found["ok"] = json!(last["ok"] == true);
+            found["text"] = last["body"]["text"].clone();
+            found["ended"] = json!(stamp());
+        }
+    });
+    Some(run)
+}
+
+fn hook_deliver(core: &Arc<Core>, mut call: HookCall) -> Value {
+    let label = core.db.get("hookkey", &call.key).map(|key| text(&key, "label").to_string()).unwrap_or_default();
+    let mut started = Vec::new();
+    for task in core.db.list("task") {
+        let first = task["events"][0].clone();
+        if task["enabled"] != true || text(&first, "type") != "hook" || !hook_match(core, &task, &first, &call) {
+            continue;
+        }
+        let values = hook_accept(&first, &call);
+        let name = text(&task, "name").to_string();
+        if let Some(run) = hook_spawn(core, task, format!("Started by a webhook call ({label})"), values) {
+            started.push(json!({ "run": run, "task": name }));
+        }
+    }
+    let waiting: Vec<Value> = hooks().waiting.values().cloned().collect();
+    let mut continued = Vec::new();
+    for held in waiting {
+        if let Some(task) = core.db.get("task", text(&held, "task")).or_else(|| held.get("whole").cloned()) {
+            if hook_match(core, &task, &held["node"], &call) {
+                continued.push(json!(text(&task, "name")));
+            }
+        }
+    }
+    let mut state = hooks();
+    state.seq += 1;
+    call.seq = state.seq;
+    let old = stamp() - 86_400_000;
+    state.calls.retain(|each| each.at > old);
+    if state.calls.len() > 200 {
+        state.calls.remove(0);
+    }
+    state.calls.push(call);
+    json!({ "started": started, "continued": continued })
+}
+
+async fn hook_wait(core: &Arc<Core>, task: &Value, event: &Value, index: usize, began: i64) -> Result<String, String> {
+    if index == 0 {
+        return Ok("This is where a webhook call starts the task.".into());
+    }
+    let id = text(task, "id").to_string();
+    let minutes = event["timeoutMin"].as_u64().unwrap_or(120).clamp(1, 10_080);
+    let ends = stamp() + minutes as i64 * 60_000;
+    let from = hooks().seq;
+    let early = event["early"] == true;
+    hooks().waiting.insert(id.clone(), json!({ "task": id, "node": event, "label": event_label(event), "since": stamp(), "until": ends, "whole": task }));
+    let stop = format!("stop:{id}");
+    let outcome = loop {
+        if core.busy.lock().unwrap().contains(&stop) {
+            break Err("Stopped".to_string());
+        }
+        if hooks().pass.remove(&id) {
+            break Ok("Continued by hand.".to_string());
+        }
+        let found = {
+            let state = hooks();
+            state.calls.iter().find(|call| (if early { call.at >= began } else { call.seq > from }) && hook_match(core, task, event, call)).map(|call| hook_accept(event, call))
+        };
+        if let Some(values) = found {
+            hooks().values.entry(id.clone()).or_default().extend(values);
+            break Ok("Continued by a webhook call.".to_string());
+        }
+        if stamp() > ends {
+            break Err(format!("No matching webhook call arrived within {minutes} minute(s)."));
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+    };
+    hooks().waiting.remove(&id);
+    outcome
+}
+
+fn hook_clean_key(given: &Value, before: Option<&Value>) -> Value {
+    let label: String = text(given, "label").chars().take(60).collect();
+    let tasks = if given["tasks"] == "all" || given["tasks"].is_null() { json!("all") } else { json!(hook_names(&given["tasks"])) };
+    json!({
+        "label": if label.is_empty() { "Webhook key".to_string() } else { label },
+        "github": before.map(|old| old["github"] == true).unwrap_or(given["github"] == true),
+        "tasks": tasks,
+        "send": given["send"] == true,
+        "scripts": given["send"] == true && given["scripts"] == true,
+        "created": before.and_then(|old| old["created"].as_i64()).unwrap_or_else(stamp),
+        "last": before.map(|old| old["last"].clone()).unwrap_or(Value::Null),
+        "lastFrom": before.map(|old| old["lastFrom"].clone()).unwrap_or(Value::Null)
+    })
+}
+
+fn hook_public(doc: &Value) -> Value {
+    let mut shown = doc.clone();
+    if let Some(fields) = shown.as_object_mut() {
+        fields.remove("hash");
+    }
+    shown
+}
+
+fn has_script(events: &[Value]) -> bool {
+    events.iter().any(|event| text(event, "type") == "script" || has_script(&items(event, "events")))
+}
+
+impl Core {
+    async fn hook_sync(&self, doc: &Value, gone: &[String]) -> Vec<String> {
+        let id = text(doc, "id").to_string();
+        let mut waiting = Vec::new();
+        let mut sent = doc.clone();
+        if let Some(fields) = sent.as_object_mut() {
+            fields.remove("places");
+        }
+        if doc["github"] == true {
+            sent["secret"] = json!(self.store.load(&format!("hook.{id}")).unwrap_or_default());
+        }
+        let wanted: Vec<String> = hook_names(&doc["places"]["runners"]);
+        for runner in wanted.iter().chain(gone.iter()) {
+            let put = wanted.contains(runner);
+            let Some(found) = self.db.get("runner", runner) else { continue };
+            let asked = if put { self.runner_call(runner, "hookKeyPut", json!({ "doc": sent })).await } else { self.runner_call(runner, "hookKeyDrop", json!({ "id": id })).await };
+            let slot = format!("{runner}x{id}");
+            match asked {
+                Ok(_) => {
+                    let _ = self.db.remove("hooksync", &slot);
+                }
+                Err(error) => {
+                    let _ = self.db.put("hooksync", &slot, &json!({ "id": slot, "runner": runner, "runnerName": text(&found, "name"), "key": id, "label": text(doc, "label"), "put": put, "why": error.message, "at": stamp() }));
+                    waiting.push(text(&found, "name").to_string());
+                }
+            }
+        }
+        waiting
+    }
+
+    pub(crate) async fn hook_flush(&self) {
+        for waiting in self.db.list("hooksync") {
+            let slot = text(&waiting, "id").to_string();
+            let runner = text(&waiting, "runner").to_string();
+            let key = text(&waiting, "key").to_string();
+            if self.db.get("runner", &runner).is_none() {
+                let _ = self.db.remove("hooksync", &slot);
+                continue;
+            }
+            match self.db.get("hookkey", &key) {
+                Some(doc) if hook_names(&doc["places"]["runners"]).contains(&runner) => {
+                    self.hook_sync(&doc, &[]).await;
+                }
+                _ => {
+                    if self.runner_call(&runner, "hookKeyDrop", json!({ "id": key })).await.is_ok() {
+                        let _ = self.db.remove("hooksync", &slot);
+                    }
+                }
+            }
+        }
+    }
+
+    pub(crate) async fn hook_op(&self, name: &str, body: &Value) -> Res {
+        match name {
+            "hookKeyList" => Ok(json!({
+                "keys": self.db.list("hookkey").iter().map(hook_public).collect::<Vec<_>>(),
+                "waiting": self.db.list("hooksync"),
+                "on": self.db.setting("hooksOn").map(|value| value == true).unwrap_or(false),
+                "port": self.db.setting("hooksPort").and_then(|value| value.as_u64()).unwrap_or(4793)
+            })),
+            "hookSet" => {
+                if let Some(on) = body["on"].as_bool() {
+                    self.db.set_setting("hooksOn", &json!(on))?;
+                }
+                if let Some(port) = body["port"].as_u64() {
+                    if !(1024..=65535).contains(&port) {
+                        return Err(fail("Choose a port between 1024 and 65535"));
+                    }
+                    self.db.set_setting("hooksPort", &json!(port))?;
+                }
+                Ok(json!({}))
+            }
+            "hookKeyCreate" => {
+                let id = random_hex(6);
+                let key = format!("aemu_{}", random_hex(24));
+                let mut doc = hook_clean_key(body, None);
+                doc["id"] = json!(id);
+                doc["hash"] = json!(crate::core::sha_hex(&key));
+                doc["places"] = json!({ "pc": body["pc"] != false, "runners": hook_names(&body["runners"]) });
+                if doc["github"] == true {
+                    self.store.save(&format!("hook.{id}"), Some(&key));
+                }
+                self.db.put("hookkey", &id, &doc)?;
+                let waiting = self.hook_sync(&doc, &[]).await;
+                Ok(json!({ "key": key, "doc": hook_public(&doc), "waiting": waiting }))
+            }
+            "hookKeyUpdate" => {
+                let id = text(body, "id").to_string();
+                let before = self.db.get("hookkey", &id).ok_or_else(|| fail("That key was removed"))?;
+                let mut doc = hook_clean_key(body, Some(&before));
+                doc["id"] = json!(id);
+                doc["hash"] = before["hash"].clone();
+                doc["places"] = json!({ "pc": body["pc"] != false, "runners": hook_names(&body["runners"]) });
+                self.db.put("hookkey", &id, &doc)?;
+                let now = hook_names(&doc["places"]["runners"]);
+                let gone: Vec<String> = hook_names(&before["places"]["runners"]).into_iter().filter(|runner| !now.contains(runner)).collect();
+                let waiting = self.hook_sync(&doc, &gone).await;
+                Ok(json!({ "doc": hook_public(&doc), "waiting": waiting }))
+            }
+            "hookKeyRevoke" => {
+                let id = text(body, "id").to_string();
+                let mut doc = self.db.get("hookkey", &id).ok_or_else(|| fail("That key was removed"))?;
+                let gone = hook_names(&doc["places"]["runners"]);
+                doc["places"] = json!({ "pc": false, "runners": [] });
+                self.db.remove("hookkey", &id)?;
+                self.store.save(&format!("hook.{id}"), None);
+                let waiting = self.hook_sync(&doc, &gone).await;
+                Ok(json!({ "waiting": waiting }))
+            }
+            "hookKeyPut" => {
+                let given = &body["doc"];
+                let id = text(given, "id").to_string();
+                let hash = text(given, "hash");
+                if id.is_empty() || !id.chars().all(|c| c.is_ascii_alphanumeric()) || hash.len() != 64 || !hash.chars().all(|c| c.is_ascii_hexdigit()) {
+                    return Err(fail("That is not a webhook key"));
+                }
+                let before = self.db.get("hookkey", &id);
+                let mut doc = hook_clean_key(given, None);
+                doc["github"] = json!(given["github"] == true);
+                doc["created"] = given["created"].clone();
+                doc["last"] = before.as_ref().map(|old| old["last"].clone()).unwrap_or(Value::Null);
+                doc["lastFrom"] = before.as_ref().map(|old| old["lastFrom"].clone()).unwrap_or(Value::Null);
+                doc["id"] = json!(id);
+                doc["hash"] = json!(hash);
+                if doc["github"] == true {
+                    let secret = text(given, "secret");
+                    if secret.is_empty() {
+                        return Err(fail("A key for GitHub needs its secret"));
+                    }
+                    self.store.save(&format!("hook.{id}"), Some(secret));
+                }
+                self.db.put("hookkey", &id, &doc)?;
+                Ok(json!({}))
+            }
+            "hookKeyDrop" => {
+                let id = text(body, "id");
+                if id.chars().all(|c| c.is_ascii_alphanumeric()) {
+                    let _ = self.db.remove("hookkey", id);
+                    self.store.save(&format!("hook.{id}"), None);
+                }
+                Ok(json!({}))
+            }
+            "hookSyncFlush" => {
+                self.hook_flush().await;
+                Ok(json!({ "waiting": self.db.list("hooksync") }))
+            }
+            _ => Err(crate::core::Fail { status: 404, message: "Not found".into() }),
+        }
+    }
+
+    async fn hook_out(&self, task: &Value, event: &Value) -> Result<String, String> {
+        let address = text(event, "url");
+        let found = reqwest::Url::parse(address).map_err(|_| "The webhook event has no valid address".to_string())?;
+        if !["http", "https"].contains(&found.scheme()) || found.host_str().unwrap_or("").is_empty() {
+            return Err("The webhook address must start with https:// or http://".into());
+        }
+        let message = text(event, "message");
+        let body = match text(event, "format") {
+            "slack" => json!({ "text": message }),
+            "discord" => json!({ "content": message }),
+            "custom" => serde_json::from_str::<Value>(text(event, "body")).map_err(|error| format!("The webhook body is not valid JSON: {error}"))?,
+            _ => json!({ "task": text(task, "name"), "repo": text(task, "repo"), "branch": text(task, "branch"), "message": message, "at": chrono::Utc::now().to_rfc3339() }),
+        };
+        let mut request = self.http.post(found.clone()).timeout(std::time::Duration::from_secs(20)).json(&body);
+        let header = text(event, "headerName");
+        if !header.is_empty() {
+            request = request.header(header, text(event, "headerValue"));
+        }
+        let response = request.send().await.map_err(|error| format!("Could not reach {}: {}", found.host_str().unwrap_or(""), error.without_url()))?;
+        let status = response.status();
+        if status.is_success() {
+            Ok(format!("Called {}: {}.", found.host_str().unwrap_or(""), status.as_u16()))
+        } else {
+            let said: String = response.text().await.unwrap_or_default().chars().take(200).collect();
+            Err(format!("{} answered {}. {said}", found.host_str().unwrap_or(""), status.as_u16()))
+        }
+    }
+
+    async fn watch_look(&self, task: &Value) -> Result<(String, serde_json::Map<String, Value>), String> {
+        let repo = text(task, "repo");
+        let watch = &task["watch"];
+        let branch = if text(watch, "branch").is_empty() { text(task, "branch") } else { text(watch, "branch") };
+        let get = |path: String| async move { self.gh(Method::GET, &path, None).await.map_err(|error| error.message) };
+        let mut values = serde_json::Map::new();
+        let mut put = |name: &str, value: &Value| {
+            if let Some(plain) = hook_plain(value) {
+                values.insert(name.to_string(), json!(plain));
+            }
+        };
+        let mark = match text(watch, "what") {
+            "release" => {
+                let found = get(format!("/repos/{repo}/releases?per_page=5")).await?;
+                let Some(first) = found.as_array().and_then(|list| list.iter().find(|each| each["draft"] != true)).cloned() else { return Ok((String::new(), serde_json::Map::new())) };
+                put("tag", &first["tag_name"]);
+                put("name", &first["name"]);
+                first["id"].to_string()
+            }
+            "tag" => {
+                let found = get(format!("/repos/{repo}/tags?per_page=1")).await?;
+                put("tag", &found[0]["name"]);
+                put("sha", &found[0]["commit"]["sha"]);
+                text(&found[0], "name").to_string()
+            }
+            "pr_opened" => {
+                let found = get(format!("/repos/{repo}/pulls?state=open&sort=created&direction=desc&per_page=1")).await?;
+                put("number", &found[0]["number"]);
+                put("branch", &found[0]["head"]["ref"]);
+                if found[0]["number"].is_null() { String::new() } else { found[0]["number"].to_string() }
+            }
+            "pr_merged" => {
+                let found = get(format!("/repos/{repo}/pulls?state=closed&sort=updated&direction=desc&per_page=15")).await?;
+                let Some(first) = found.as_array().and_then(|list| list.iter().find(|each| each["merged_at"].is_string())).cloned() else { return Ok((String::new(), serde_json::Map::new())) };
+                put("number", &first["number"]);
+                put("branch", &first["base"]["ref"]);
+                format!("{}@{}", first["number"], text(&first, "merged_at"))
+            }
+            "run_done" => {
+                let file = text(watch, "workflow");
+                let path = if file.is_empty() { format!("/repos/{repo}/actions/runs?status=completed&per_page=15") } else { format!("/repos/{repo}/actions/workflows/{}/runs?status=completed&per_page=15", urlencoding::encode(file)) };
+                let found = get(path).await?;
+                let wanted = text(watch, "result");
+                let Some(first) = items(&found, "workflow_runs").into_iter().find(|run| wanted.is_empty() || wanted == "any" || run["conclusion"] == wanted) else { return Ok((String::new(), serde_json::Map::new())) };
+                put("run", &first["id"]);
+                put("result", &first["conclusion"]);
+                put("workflow", &first["name"]);
+                put("branch", &first["head_branch"]);
+                first["id"].to_string()
+            }
+            _ => {
+                let path = if branch.is_empty() { format!("/repos/{repo}/commits?per_page=1") } else { format!("/repos/{repo}/commits?sha={}&per_page=1", urlencoding::encode(branch)) };
+                let found = get(path).await?;
+                put("sha", &found[0]["sha"]);
+                put("branch", &json!(branch));
+                text(&found[0], "sha").to_string()
+            }
+        };
+        Ok((mark, values))
+    }
+}
+
+async fn watch_tick(core: Arc<Core>, task: Value) {
+    let id = text(&task, "id").to_string();
+    let watch = &task["watch"];
+    let sign = format!("{}|{}|{}|{}|{}|{}", text(&task, "repo"), text(&task, "branch"), text(watch, "what"), text(watch, "branch"), text(watch, "workflow"), text(watch, "result"));
+    if let Ok((mark, values)) = core.watch_look(&task).await {
+        let seen = core.db.get("watch", &id);
+        let known = seen.as_ref().map(|seen| text(seen, "sign") == sign).unwrap_or(false);
+        let fresh = known && !mark.is_empty() && seen.as_ref().map(|seen| text(seen, "mark") != mark).unwrap_or(false);
+        let said = match text(watch, "what") {
+            "release" => "a new release",
+            "tag" => "a new tag",
+            "pr_opened" => "a new pull request",
+            "pr_merged" => "a merged pull request",
+            "run_done" => "an action run finishing",
+            _ => "a new commit",
+        };
+        if !known || (fresh && hook_spawn(&core, task.clone(), format!("Started by {said} on GitHub"), values).is_some()) {
+            let _ = core.db.put("watch", &id, &json!({ "id": id, "sign": sign, "mark": mark, "at": stamp() }));
+        }
+    }
+    hooks().watching.remove(&id);
+}
+
+fn hook_task(core: &Core, key: &Value, wanted: &str) -> Result<Value, (u16, String)> {
+    if wanted.is_empty() {
+        return Err((400, "Say which task: send \"task\" with its ID or its name.".into()));
+    }
+    let all = core.db.list("task");
+    let found: Vec<&Value> = match all.iter().find(|task| text(task, "id") == wanted) {
+        Some(exact) => vec![exact],
+        None => all.iter().filter(|task| text(task, "name").eq_ignore_ascii_case(wanted)).collect(),
+    };
+    match found.as_slice() {
+        [one] if hook_reach(key, one) => Ok((*one).clone()),
+        [_] => Err((403, "This key may not use that task.".into())),
+        [] => Err((404, "There is no task with that ID or name here.".into())),
+        _ => Err((409, "More than one task has that name. Use the task's ID instead.".into())),
+    }
+}
+
+pub async fn hook_http(core: &Arc<Core>, ask: HookAsk) -> (u16, Value) {
+    let said = |status: u16, message: &str| (status, json!({ "error": message }));
+    let now = stamp();
+    if hooks().misses.get(&ask.from).map(|(_, until)| *until > now).unwrap_or(false) {
+        return said(429, "Too many wrong keys from your address. Try again in 15 minutes.");
+    }
+    let keys = core.db.list("hookkey");
+    let here = |key: &Value| core.is_runner() || key["places"]["pc"] != false;
+    let path = ask.path.trim_end_matches('/').to_string();
+    let found = if path == "/github" {
+        let given = ask.signature.strip_prefix("sha256=").unwrap_or("").to_lowercase();
+        keys.iter().filter(|key| key["github"] == true && here(key)).find(|key| {
+            let secret = core.store.load(&format!("hook.{}", text(key, "id"))).unwrap_or_default();
+            !secret.is_empty() && same_text(&hex(&hmac_sha256(secret.as_bytes(), &ask.body)), &given)
+        })
+    } else {
+        let hash = crate::core::sha_hex(ask.key.trim());
+        keys.iter().filter(|key| key["github"] != true && here(key)).find(|key| !ask.key.trim().is_empty() && same_text(text(key, "hash"), &hash))
+    };
+    let Some(key) = found.cloned() else {
+        let mut state = hooks();
+        if state.misses.len() > 5000 {
+            state.misses.retain(|_, (_, until)| *until > now);
+        }
+        let seen = state.misses.entry(ask.from.clone()).or_insert((0, 0));
+        seen.0 += 1;
+        if seen.0 >= HOOK_MISSES {
+            *seen = (0, now + HOOK_BLOCK_MS);
+        }
+        return said(401, if path == "/github" { "The signature does not match any GitHub key here." } else { "Send a valid key in the X-AEMU-Key header." });
+    };
+    hooks().misses.remove(&ask.from);
+    let id = text(&key, "id").to_string();
+    if now - key["last"].as_i64().unwrap_or(0) > 30_000 {
+        let mut used = key.clone();
+        used["last"] = json!(now);
+        used["lastFrom"] = json!(ask.from);
+        let _ = core.db.put("hookkey", &id, &used);
+    }
+    let body: Value = if ask.body.is_empty() { json!({}) } else { serde_json::from_slice(&ask.body).unwrap_or(Value::Null) };
+    if body.is_null() {
+        return said(400, "The body must be JSON.");
+    }
+    let method = ask.method.to_uppercase();
+    match (method.as_str(), path.as_str()) {
+        ("POST", "/github") => {
+            if ask.event == "ping" {
+                return (200, json!({ "ok": true, "text": "AEMU received GitHub's test call." }));
+            }
+            let named = |given: &str, lead: &str| given.strip_prefix(lead).unwrap_or("").to_string();
+            let given = text(&body, "ref");
+            let mut branch = named(given, "refs/heads/");
+            let mut tag = named(given, "refs/tags/");
+            if ask.event == "pull_request" {
+                branch = text(&body["pull_request"]["base"], "ref").to_string();
+            }
+            if ask.event == "release" {
+                tag = text(&body["release"], "tag_name").to_string();
+                branch = text(&body["release"], "target_commitish").to_string();
+            }
+            if ask.event == "create" && body["ref_type"] == "tag" {
+                tag = given.to_string();
+            }
+            let mut values = serde_json::Map::new();
+            for (name, value) in [
+                ("event", json!(ask.event)),
+                ("repo", body["repository"]["full_name"].clone()),
+                ("branch", json!(branch)),
+                ("tag", json!(tag)),
+                ("sha", if body["after"].is_string() { body["after"].clone() } else { body["pull_request"]["head"]["sha"].clone() }),
+                ("action", body["action"].clone()),
+                ("number", body["number"].clone()),
+            ] {
+                if let Some(plain) = hook_plain(&value).filter(|plain| !plain.is_empty()) {
+                    values.insert(name.to_string(), json!(plain));
+                }
+            }
+            let call = HookCall { seq: 0, at: now, name: ask.event.clone(), key: id, github: true, repo: text(&body["repository"], "full_name").to_string(), branch, values };
+            (200, hook_deliver(core, call))
+        }
+        ("GET", "") => (200, json!({ "ok": true, "key": text(&key, "label") })),
+        ("GET", "/tasks") => {
+            let busy = core.busy.lock().unwrap().clone();
+            let waiting: Vec<String> = hooks().waiting.keys().cloned().collect();
+            let list: Vec<Value> = core
+                .db
+                .list("task")
+                .iter()
+                .filter(|task| hook_reach(&key, task))
+                .map(|task| {
+                    let id = text(task, "id");
+                    json!({ "id": id, "name": text(task, "name"), "repo": text(task, "repo"), "enabled": task["enabled"] == true, "running": busy.contains(id), "waiting": waiting.iter().any(|each| each == id), "last": task["last"] })
+                })
+                .collect();
+            (200, json!({ "tasks": list }))
+        }
+        ("POST", "/event") => {
+            let name: String = text(&body, "event").chars().take(80).collect();
+            if name.is_empty() {
+                return said(400, "Send \"event\" with the name the tasks listen for.");
+            }
+            let call = HookCall { seq: 0, at: now, name, key: id, github: false, repo: String::new(), branch: String::new(), values: hook_given(&body) };
+            (200, hook_deliver(core, call))
+        }
+        ("POST", "/run") => {
+            let task = match hook_task(core, &key, text(&body, "task")) {
+                Ok(task) => task,
+                Err((status, message)) => return said(status, &message),
+            };
+            let first = task["events"][0].clone();
+            let wanted = if text(&first, "type") == "hook" { hook_names(&first["accept"]) } else { Vec::new() };
+            let values: serde_json::Map<String, Value> = hook_given(&body).into_iter().filter(|(name, _)| wanted.contains(name)).collect();
+            let name = text(&task, "name").to_string();
+            match hook_spawn(core, task, format!("Started by a webhook call ({})", text(&key, "label")), values) {
+                Some(run) => (202, json!({ "run": run, "task": name })),
+                None => said(409, "That task is already running."),
+            }
+        }
+        ("POST", "/stop") => {
+            let wanted = match hooks().runs.get(text(&body, "run")) {
+                Some(run) => text(run, "task").to_string(),
+                None => text(&body, "task").to_string(),
+            };
+            let task = match hook_task(core, &key, &wanted) {
+                Ok(task) => task,
+                Err((status, message)) => return said(status, &message),
+            };
+            let task_id = text(&task, "id").to_string();
+            let mut busy = core.busy.lock().unwrap();
+            if !busy.contains(&task_id) {
+                return said(409, "That task is not running.");
+            }
+            busy.insert(format!("stop:{task_id}"));
+            (200, json!({ "stopping": text(&task, "name") }))
+        }
+        ("POST", "/enable") => {
+            let mut task = match hook_task(core, &key, text(&body, "task")) {
+                Ok(task) => task,
+                Err((status, message)) => return said(status, &message),
+            };
+            let Some(on) = body["on"].as_bool() else { return said(400, "Send \"on\" as true or false.") };
+            task["enabled"] = json!(on);
+            task["next"] = json!(if on { next_after(&task, Local::now()).unwrap_or(0) } else { 0 });
+            match core.db.put("task", text(&task, "id"), &task) {
+                Ok(_) => (200, json!({ "task": text(&task, "name"), "enabled": on })),
+                Err(error) => said(500, &error.message),
+            }
+        }
+        ("POST", "/send") => {
+            if key["send"] != true {
+                return said(403, "This key may not send its own tasks. That is switched on for each key in AEMU's Settings, Webhooks.");
+            }
+            let given = &body["task"];
+            let repo = match need_repo(given) {
+                Ok(repo) => repo,
+                Err(_) => return said(400, "The task needs \"repo\", such as owner/name."),
+            };
+            let events: Vec<Value> = items(given, "events").iter().filter_map(clean_event).collect();
+            if events.is_empty() || events.len() != items(given, "events").len() {
+                return said(400, "The task needs \"events\", and every one must be a kind AEMU knows.");
+            }
+            if has_script(&events) && key["scripts"] != true {
+                return said(403, "This key may not send tasks that contain scripts.");
+            }
+            let events: Vec<Value> = events.into_iter().map(|event| core.materialize(event)).collect();
+            let name: String = text(given, "name").chars().take(80).collect();
+            let task_id = random_hex(8);
+            let task = json!({
+                "id": task_id,
+                "name": if name.is_empty() { "Sent by webhook".to_string() } else { name },
+                "repo": repo,
+                "branch": if crate::core::branch_ok(text(given, "branch")) { text(given, "branch") } else { "" },
+                "when": "",
+                "timed": false,
+                "zone": "",
+                "repeat": { "on": false, "kind": "", "days": [] },
+                "enabled": true,
+                "events": events,
+                "origin": if core.is_runner() { "webhook" } else { "desktop" },
+                "confirmed": true,
+                "created": now,
+                "last": Value::Null,
+                "next": 0
+            });
+            if body["save"] == true {
+                if let Err(error) = core.db.put("task", &task_id, &task) {
+                    return said(500, &error.message);
+                }
+            }
+            let name = text(&task, "name").to_string();
+            match hook_spawn(core, task, format!("Sent and started by a webhook call ({})", text(&key, "label")), hook_given(&body)) {
+                Some(run) => (202, json!({ "run": run, "task": name, "id": task_id, "saved": body["save"] == true })),
+                None => said(409, "That task is already running."),
+            }
+        }
+        ("GET", other) if other.starts_with("/run/") => {
+            let state = hooks();
+            let Some(run) = state.runs.get(&other[5..]).cloned() else { return said(404, "There is no run with that number here. Runs are forgotten when AEMU restarts.") };
+            let mut shown = run.clone();
+            if run["state"] == "running" && state.waiting.contains_key(text(&run, "task")) {
+                shown["state"] = json!("waiting");
+            }
+            (200, shown)
+        }
+        _ => said(404, "AEMU does not know that webhook address."),
+    }
 }
 
 fn clean_downloads(core: &Core) {
@@ -1030,6 +1861,19 @@ pub async fn engine(core: Arc<Core>) {
             tokio::spawn(async move {
                 me.runner_flush().await;
             });
+        }
+        if ticks % 120 == 45 && !core.is_runner() && !core.db.list("hooksync").is_empty() {
+            let me = core.clone();
+            tokio::spawn(async move {
+                me.hook_flush().await;
+            });
+        }
+        if ticks % 60 == 15 && core.signed_in() {
+            for task in core.db.list("task") {
+                if task["enabled"] == true && task["watch"]["on"] == true && hooks().watching.insert(text(&task, "id").to_string()) {
+                    tokio::spawn(watch_tick(core.clone(), task));
+                }
+            }
         }
         let now = Local::now();
         for mut task in core.db.list("task") {

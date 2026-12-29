@@ -66,6 +66,7 @@ This listens on port 4790 of the machine. Put it behind HTTPS before pairing ove
 - **Other devices get a key.** In AEMU click **Add a device** on the runner. It shows a key that works once and for 15 minutes. On the other device choose **A device key** when adding the runner. A device added this way can use the runner but cannot add or remove devices or change the secret.
 - **Revoking.** **Revoke everywhere** under **Devices you added** removes a device from every runner. If a runner cannot be reached, AEMU keeps the revoke and sends it when the runner is back.
 - **Everyone paired shares the runner.** There is one GitHub sign-in and one set of tasks per runner.
+- **Webhook calls need a key.** The address `/hook` on the runner lets other systems start, stop and check the runner's tasks. Every call needs a key made in AEMU under **Settings**, **Webhooks** and ticked for this runner, or GitHub's signature made with a key for GitHub. The runner keeps only a scrambled form of ordinary keys. After 10 wrong keys from one address, that address is refused for 15 minutes. With no keys, every call is refused.
 
 ## Monitor
 
@@ -107,6 +108,18 @@ A live screen normally connects the viewer straight to GitHub's machine. On some
 - **Turning it off** refuses new streams at once and makes every pass already handed out worthless. Streams already passing through end within about 10 minutes.
 - **There is no speed cap on video**, so the limit on how much data it can use is the number of ports. Narrow `AEMU_TURN_PORTS` if you want fewer streams at once.
 
+## Notifications through ntfy
+
+The runner can stand in for an ntfy server, so the free ntfy phone app gets your AEMU notifications from your own runner.
+
+1. In AEMU open **Settings**, **Notifications**, add **ntfy**, and choose this runner as the server. Type a topic that is long and hard to guess, then save.
+2. In the ntfy app add a subscription to the same topic, tick **Use another server**, and enter the runner's address.
+
+- **Only AEMU can send.** Messages come from an AEMU paired with the runner. Nobody else can post to a topic.
+- **Only saved topics exist.** A topic works once AEMU has saved it to the runner; any other topic is refused. Anyone who knows a saved topic can read its messages, which is how ntfy works, so keep topics hard to guess.
+- **Messages are kept for 12 hours**, in memory, so a phone that was offline catches up. They are gone if the runner restarts.
+- **iPhones need a wake-up call.** Apple does not let the ntfy app stay connected in the background. For each message the runner sends ntfy.sh a scrambled form of the topic's address and the message's number, never the message itself, and ntfy.sh wakes the phone, which then fetches the message from the runner. This needs `AEMU_PUBLIC_URL` to be exactly the address typed into the ntfy app. Set `AEMU_NTFY_UPSTREAM=off` to turn it off; Android phones do not need it.
+
 ## Repositories on the runner
 
 A paired device can ask the runner to clone a repository (`repoClone`), list the ones it holds (`repoList`), and work with them: status, branches, commit, pull, push, merge and the rest. The runner uses its own GitHub sign-in for this.
@@ -137,6 +150,7 @@ If `AEMU_SECRET_HASH` is not set, the runner prints a pairing code in its log wh
 | `AEMU_RELAY_KB_PER_SECOND` | Speed cap for each relayed link, each way (default 2048) |
 | `AEMU_PROXIES` | How many proxies sit in front of the runner, so limits count the real visitor. Leave it unset: the runner measures it on start by calling its own public address, and the log says what it found. Set it only to fix the number by hand |
 | `AEMU_PUBLIC_URL` | The runner's public address, used for that measuring. On Coolify it is found automatically |
+| `AEMU_NTFY_UPSTREAM` | Where the runner sends the wake-up call for iPhones using ntfy (default `https://ntfy.sh`). Set to `off` to send none |
 | `AEMU_EXTRA_CA` | Path to an extra certificate to trust, for networks that inspect HTTPS |
 
 ## Where the code comes from
