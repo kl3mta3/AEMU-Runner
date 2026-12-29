@@ -224,6 +224,8 @@ impl Core {
                 self.db.remove("saved", text(body, "id"))?;
                 Ok(json!({}))
             }
+            "taskExport" => self.task_export(body).await,
+            "taskImport" => self.task_import(body).await,
             "savedExport" => self.saved_export(body).await,
             "savedImport" => self.saved_import().await,
             "notifyList" => Ok(self.notify_list()),
@@ -429,6 +431,234 @@ impl Core {
         let saved = json!({ "id": id, "name": name, "event": event });
         self.db.put("saved", &id, &saved)?;
         Ok(saved)
+    }
+
+    fn export_events(&self, events: Vec<Value>, notes: &mut Vec<String>) -> Vec<Value> {
+        let mut made = Vec::new();
+        for given in events {
+            let mut event = if text(&given, "type") == "saved" {
+                match self.db.get("saved", text(&given, "saved")) {
+                    Some(saved) => {
+                        let mut inner = saved["event"].clone();
+                        inner["onFail"] = given["onFail"].clone();
+                        if given["off"] == true {
+                            inner["off"] = json!(true);
+                        }
+                        if text(&inner, "title").is_empty() {
+                            inner["title"] = saved["name"].clone();
+                        }
+                        inner
+                    }
+                    None => {
+                        notes.push("A Saved Event this task used was removed, so it is not in the file.".into());
+                        continue;
+                    }
+                }
+            } else {
+                given
+            };
+            let label = event_label(&event);
+            let mut fill: Vec<&str> = Vec::new();
+            match text(&event, "type") {
+                "script" => {
+                    let path = std::path::PathBuf::from(text(&event, "path"));
+                    let name = path.file_name().and_then(|name| name.to_str()).unwrap_or("script.sh").to_string();
+                    match std::fs::read_to_string(&path) {
+                        Ok(found) if found.len() <= 400_000 => event["scriptBody"] = json!(found),
+                        _ => {
+                            fill.push("script");
+                            notes.push(format!("The script of \"{label}\" could not be read here, so the file has the event without its script."));
+                        }
+                    }
+                    event["scriptName"] = json!(name);
+                }
+                "hookout" => {
+                    if !text(&event, "headerValue").is_empty() {
+                        fill.push("headerValue");
+                    }
+                }
+                "hook" => {
+                    if !items(&event, "keys").is_empty() {
+                        fill.push("keys");
+                    }
+                }
+                "notify" => {
+                    let name = self.db.get("notify", text(&event, "dest")).map(|dest| if text(&dest, "name").is_empty() { text(&dest, "type").to_string() } else { text(&dest, "name").to_string() }).unwrap_or_default();
+                    event["destName"] = json!(name);
+                }
+                "runner" => {
+                    let name = self.db.get("runner", text(&event, "runner")).map(|runner| text(&runner, "name").to_string()).unwrap_or_default();
+                    event["runnerName"] = json!(name);
+                    let inner = self.export_events(items(&event, "events"), notes);
+                    event["events"] = Value::Array(inner);
+                }
+                _ => {}
+            }
+            if let Some(fields) = event.as_object_mut() {
+                for gone in ["id", "path", "headerValue", "keys", "dest", "runner", "collapsed", "env"] {
+                    fields.remove(gone);
+                }
+                if !fill.is_empty() {
+                    fields.insert("fill".into(), json!(fill));
+                }
+            }
+            made.push(event);
+        }
+        made
+    }
+
+    async fn task_export(&self, body: &Value) -> Res {
+        let task = if body["task"].is_object() { body["task"].clone() } else { self.db.get("task", text(body, "id")).ok_or_else(|| fail("That Scheduled Task was removed"))? };
+        let mut notes = Vec::new();
+        let events = self.export_events(items(&task, "events"), &mut notes);
+        let mut kept = serde_json::Map::new();
+        for field in ["name", "repo", "branch", "when", "timed", "repeat", "watch", "zone"] {
+            if !task[field].is_null() {
+                kept.insert(field.into(), task[field].clone());
+            }
+        }
+        kept.insert("events".into(), Value::Array(events));
+        let file = json!({ "aemu": "task", "version": 1, "exported": chrono::Utc::now().to_rfc3339(), "task": Value::Object(kept) });
+        let written = serde_json::to_string_pretty(&file).unwrap_or_default();
+        let safe: String = text(&task, "name").chars().map(|c| if c.is_ascii_alphanumeric() || c == '-' || c == '_' { c } else { '-' }).take(60).collect();
+        let name = format!("{}.aemu-task.json", if safe.is_empty() { "task".to_string() } else { safe });
+        if self.dev || body["asText"] == true {
+            return Ok(json!({ "text": written, "name": name, "notes": notes }));
+        }
+        let picked = crate::dialogs::save_file("Export this Scheduled Task", &name).await;
+        let Some(target) = picked else { return Ok(json!({ "cancelled": true })) };
+        std::fs::write(&target, written)?;
+        Ok(json!({ "file": target.to_string_lossy(), "notes": notes }))
+    }
+
+    fn import_events(&self, given: Vec<Value>, notes: &mut Vec<String>, scripts: &mut usize, nested: bool) -> Res<Vec<Value>> {
+        let mut made = Vec::new();
+        for raw in given {
+            let mut event = clean_event(&raw).ok_or_else(|| fail("The file has an event of a kind this copy of AEMU does not know. It may come from a newer version."))?;
+            event["id"] = json!(random_hex(6));
+            let label = event_label(&event);
+            let fill: Vec<String> = items(&event, "fill").iter().filter_map(|each| each.as_str().map(String::from)).collect();
+            match text(&event, "type") {
+                "saved" => return Err(fail("The file refers to a Saved Event, which a task file cannot carry.")),
+                "script" => {
+                    let body = event["scriptBody"].as_str().map(String::from);
+                    match body {
+                        Some(found) if found.len() <= 400_000 => {
+                            let given = text(&event, "scriptName");
+                            let safe: String = given.chars().map(|c| if c.is_ascii_alphanumeric() || c == '-' || c == '_' || c == '.' { c } else { '-' }).take(80).collect();
+                            let name = if safe.is_empty() || safe.starts_with('.') { format!("script-{}.sh", random_hex(4)) } else { safe };
+                            let folder = script_folder();
+                            let _ = std::fs::create_dir_all(&folder);
+                            let mut target = folder.join(&name);
+                            if target.exists() && std::fs::read_to_string(&target).map(|old| old != found).unwrap_or(true) {
+                                let (stem, ending) = match name.rsplit_once('.') {
+                                    Some((stem, ending)) => (stem.to_string(), format!(".{ending}")),
+                                    None => (name.clone(), String::new()),
+                                };
+                                target = folder.join(format!("{stem}-imported-{}{ending}", random_hex(3)));
+                            }
+                            std::fs::write(&target, found)?;
+                            event["path"] = json!(target.to_string_lossy());
+                            *scripts += 1;
+                        }
+                        Some(_) => return Err(fail("A script in the file is too long.")),
+                        None => notes.push(format!("\"{label}\" came without its script. Choose a script for it.")),
+                    }
+                }
+                "hookout" => {
+                    if fill.iter().any(|each| each == "headerValue") {
+                        notes.push(format!("\"{label}\" sends a key or token with its call. It was left out of the file, so enter the header value again."));
+                    }
+                }
+                "hook" => {
+                    if fill.iter().any(|each| each == "keys") {
+                        notes.push(format!("\"{label}\" was limited to certain webhook keys. Keys are not in the file, so it now accepts any allowed key. Choose keys again if you want that limit."));
+                    }
+                }
+                "notify" => {
+                    let wanted = text(&event, "destName").to_string();
+                    let found = self.db.list("notify").into_iter().find(|dest| !wanted.is_empty() && (text(dest, "name") == wanted || (text(dest, "name").is_empty() && text(dest, "type") == wanted)));
+                    match found {
+                        Some(dest) => event["dest"] = dest["id"].clone(),
+                        None => notes.push(format!("\"{label}\" used the notification \"{wanted}\", which is not set up here. Choose one for it.")),
+                    }
+                }
+                "runner" => {
+                    if nested {
+                        return Err(fail("The file has a runner block inside a runner block."));
+                    }
+                    let wanted = text(&event, "runnerName").to_string();
+                    match self.db.list("runner").into_iter().find(|runner| !wanted.is_empty() && text(runner, "name") == wanted) {
+                        Some(runner) => event["runner"] = runner["id"].clone(),
+                        None => notes.push(format!("A runner block used the runner \"{wanted}\", which is not added here. Choose a runner for it.")),
+                    }
+                    let inner = self.import_events(items(&event, "events"), notes, scripts, true)?;
+                    event["events"] = Value::Array(inner);
+                }
+                _ => {}
+            }
+            if let Some(fields) = event.as_object_mut() {
+                for gone in ["fill", "scriptBody", "scriptName", "destName", "runnerName", "headerValue", "keys", "env"] {
+                    if gone == "scriptName" && !fields.contains_key("path") {
+                        continue;
+                    }
+                    fields.remove(gone);
+                }
+            }
+            made.push(event);
+        }
+        Ok(made)
+    }
+
+    async fn task_import(&self, body: &Value) -> Res {
+        let written = match body["text"].as_str() {
+            Some(given) => given.to_string(),
+            None => {
+                if self.dev {
+                    return Err(fail("Importing from a file needs the desktop app"));
+                }
+                let picked = crate::dialogs::pick_file("Import a Scheduled Task", Some(("AEMU Scheduled Task", &["json"]))).await;
+                let Some(file) = picked else { return Ok(json!({ "cancelled": true })) };
+                if std::fs::metadata(&file).map(|found| found.len()).unwrap_or(0) > 2_000_000 {
+                    return Err(fail("That file is too large to be an AEMU Scheduled Task"));
+                }
+                std::fs::read_to_string(&file)?
+            }
+        };
+        if written.len() > 2_000_000 {
+            return Err(fail("That file is too large to be an AEMU Scheduled Task"));
+        }
+        let found: Value = serde_json::from_str(&written).map_err(|_| fail("That file is not an AEMU Scheduled Task"))?;
+        if found["aemu"] != "task" || !found["task"].is_object() {
+            return Err(fail("That file is not an AEMU Scheduled Task"));
+        }
+        if found["version"].as_u64().unwrap_or(0) > 1 {
+            return Err(fail("That file was made by a newer version of AEMU. Update AEMU to import it."));
+        }
+        let given = &found["task"];
+        if items(given, "events").is_empty() {
+            return Err(fail("The task in that file has no events"));
+        }
+        let mut notes = Vec::new();
+        let mut scripts = 0usize;
+        let events = self.import_events(items(given, "events"), &mut notes, &mut scripts, false)?;
+        let mut kept = serde_json::Map::new();
+        kept.insert("id".into(), json!(""));
+        let name: String = text(given, "name").chars().take(80).collect();
+        kept.insert("name".into(), json!(name));
+        let repo = if need_repo(given).is_ok() { text(given, "repo") } else { "" };
+        kept.insert("repo".into(), json!(repo));
+        let branch = if crate::core::branch_ok(text(given, "branch")) { text(given, "branch") } else { "" };
+        kept.insert("branch".into(), json!(branch));
+        kept.insert("when".into(), json!(text(given, "when")));
+        kept.insert("timed".into(), json!(given["timed"] != false));
+        kept.insert("repeat".into(), if given["repeat"].is_object() { given["repeat"].clone() } else { json!({ "on": false, "kind": "daily", "days": [] }) });
+        if given["watch"].is_object() {
+            kept.insert("watch".into(), given["watch"].clone());
+        }
+        kept.insert("enabled".into(), json!(true));
+        kept.insert("events".into(), Value::Array(events));
+        Ok(json!({ "task": Value::Object(kept), "notes": notes, "scripts": scripts }))
     }
 
     async fn saved_export(&self, body: &Value) -> Res {
