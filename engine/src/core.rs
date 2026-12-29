@@ -1321,6 +1321,7 @@ impl Core {
             "start" => self.start(&body).await,
             "runs" => self.runs(&body).await,
             "cancel" => self.cancel(&body).await,
+            "rerun" => self.rerun(&body).await,
             "run" => self.run(&body).await,
             "jobLog" => self.job_log(&body).await,
             "download" => self.download(&body).await,
@@ -2261,6 +2262,14 @@ impl Core {
         let repo = need_repo(body)?;
         let id = need_id(body)?;
         self.gh(Method::POST, &format!("/repos/{repo}/actions/runs/{id}/cancel"), None).await?;
+        Ok(json!({}))
+    }
+
+    async fn rerun(&self, body: &Value) -> Res {
+        let repo = need_repo(body)?;
+        let id = need_id(body)?;
+        let part = if body["failed"] == true { "rerun-failed-jobs" } else { "rerun" };
+        self.gh(Method::POST, &format!("/repos/{repo}/actions/runs/{id}/{part}"), None).await?;
         Ok(json!({}))
     }
 

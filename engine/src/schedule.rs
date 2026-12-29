@@ -905,25 +905,59 @@ impl Core {
     }
 }
 
+fn switched_on(events: Vec<Value>) -> Vec<Value> {
+    events
+        .into_iter()
+        .filter(|event| event["off"] != true)
+        .filter_map(|mut event| {
+            if event["events"].is_array() {
+                let had = items(&event, "events").len();
+                let inner = switched_on(items(&event, "events"));
+                if had > 0 && inner.is_empty() {
+                    return None;
+                }
+                event["events"] = Value::Array(inner);
+            }
+            Some(event)
+        })
+        .collect()
+}
+
+fn first_on(task: &Value) -> Value {
+    switched_on(items(task, "events")).into_iter().next().unwrap_or(Value::Null)
+}
+
 pub async fn run_task(core: Arc<Core>, task: Value, reason: String) {
     let id = text(&task, "id").to_string();
     let stop = format!("stop:{id}");
     core.busy.lock().unwrap().remove(&stop);
     let began = stamp();
-    let scripts = items(&task, "events").iter().any(|each| text(each, "type") == "hook" && each["scripts"] == true);
+    let scripts = switched_on(items(&task, "events")).iter().any(|each| text(each, "type") == "hook" && each["scripts"] == true);
     let mut steps: Vec<Value> = Vec::new();
+    let mut ran = 0usize;
+    let mut skipped = 0usize;
+    let mut place = 0usize;
     let mut good = true;
     let mut summary = String::new();
     if !core.signed_in() {
         good = false;
         summary = "AEMU is not signed in to GitHub, so the task did not run.".to_string();
     } else {
-        for (index, given) in items(&task, "events").into_iter().enumerate() {
+        for given in items(&task, "events") {
             if core.busy.lock().unwrap().contains(&stop) {
                 good = false;
                 summary = "Stopped by hand.".to_string();
                 break;
             }
+            let kept = switched_on(vec![given.clone()]).into_iter().next();
+            let Some(given) = kept else {
+                skipped += 1;
+                steps.push(json!({ "label": event_label(&given), "type": text(&given, "type"), "ok": true, "skipped": true, "text": "Switched off, so it was skipped.", "ms": 0 }));
+                continue;
+            };
+            let index = place;
+            place += 1;
+            ran += 1;
             let event = if text(&given, "type") == "saved" {
                 match core.db.get("saved", text(&given, "saved")) {
                     Some(saved) => {
@@ -971,7 +1005,16 @@ pub async fn run_task(core: Arc<Core>, task: Value, reason: String) {
         }
     }
     if summary.is_empty() {
-        summary = if good { format!("All {} event(s) finished.", steps.len()) } else { "Finished with errors.".to_string() };
+        summary = if !good {
+            "Finished with errors.".to_string()
+        } else if ran == 0 && skipped > 0 {
+            "Every event is switched off, so nothing ran.".to_string()
+        } else {
+            format!("All {ran} event(s) finished.")
+        };
+    }
+    if skipped > 0 && ran > 0 {
+        summary = format!("{summary} {skipped} switched off and skipped.");
     }
     let repo = text(&task, "repo").to_string();
     let name = text(&task, "name").to_string();
@@ -1205,7 +1248,7 @@ fn hook_deliver(core: &Arc<Core>, mut call: HookCall) -> Value {
     let label = core.db.get("hookkey", &call.key).map(|key| text(&key, "label").to_string()).unwrap_or_default();
     let mut started = Vec::new();
     for task in core.db.list("task") {
-        let first = task["events"][0].clone();
+        let first = first_on(&task);
         if task["enabled"] != true || text(&first, "type") != "hook" || !hook_match(core, &task, &first, &call) {
             continue;
         }
@@ -1687,7 +1730,7 @@ pub async fn hook_http(core: &Arc<Core>, ask: HookAsk) -> (u16, Value) {
                 Ok(task) => task,
                 Err((status, message)) => return said(status, &message),
             };
-            let first = task["events"][0].clone();
+            let first = first_on(&task);
             let wanted = if text(&first, "type") == "hook" { hook_names(&first["accept"]) } else { Vec::new() };
             let values: serde_json::Map<String, Value> = hook_given(&body).into_iter().filter(|(name, _)| wanted.contains(name)).collect();
             let name = text(&task, "name").to_string();
