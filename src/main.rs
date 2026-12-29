@@ -109,7 +109,7 @@ fn refuse(status: StatusCode, message: &str) -> Response {
 
 fn secure(headers: &HeaderMap) -> bool {
     match headers.get("x-forwarded-proto").and_then(|value| value.to_str().ok()) {
-        Some(found) => found.split(',').next().map(str::trim) == Some("https"),
+        Some(found) => matches!(found.split(',').next().map(|first| first.trim().to_ascii_lowercase()).as_deref(), Some("https") | Some("wss")),
         None => true,
     }
 }
