@@ -260,7 +260,7 @@ impl Relay {
     }
 }
 
-pub async fn stun(port: u16) {
+pub async fn stun(port: u16, on: Arc<std::sync::atomic::AtomicBool>) {
     let Ok(socket) = tokio::net::UdpSocket::bind(("0.0.0.0", port)).await else {
         eprintln!("The relay could not listen for direct-connection checks on UDP port {port}.");
         return;
@@ -268,6 +268,9 @@ pub async fn stun(port: u16) {
     let mut buffer = [0u8; 600];
     loop {
         let Ok((size, from)) = socket.recv_from(&mut buffer).await else { continue };
+        if !on.load(Ordering::Relaxed) {
+            continue;
+        }
         if size < 20 || size > 548 || buffer[0] != 0x00 || buffer[1] != 0x01 || buffer[4..8] != [0x21, 0x12, 0xA4, 0x42] {
             continue;
         }
@@ -325,7 +328,7 @@ impl turn::auth::AuthHandler for Gate {
 }
 
 pub struct Video {
-    pub host: String,
+    host: Mutex<String>,
     pub port: u16,
     pub low: u16,
     pub high: u16,
@@ -335,7 +338,23 @@ pub struct Video {
 
 impl Video {
     pub fn new(host: String, port: u16, low: u16, high: u16) -> Video {
-        Video { host, port, low, high, secret: Arc::new(Mutex::new(String::new())), server: tokio::sync::Mutex::new(None) }
+        Video { host: Mutex::new(host), port, low, high, secret: Arc::new(Mutex::new(String::new())), server: tokio::sync::Mutex::new(None) }
+    }
+
+    pub fn host(&self) -> String {
+        self.host.lock().unwrap().clone()
+    }
+
+    pub async fn rehost(&self, host: String) {
+        if self.host() == host {
+            return;
+        }
+        self.stop();
+        let mut held = self.server.lock().await;
+        if let Some(server) = held.take() {
+            let _ = server.close().await;
+        }
+        *self.host.lock().unwrap() = host;
     }
 
     pub fn running(&self) -> bool {
@@ -346,13 +365,17 @@ impl Video {
         use turn::relay::relay_range::RelayAddressGeneratorRanges;
         use turn::server::config::{ConnConfig, ServerConfig};
         let mut held = self.server.lock().await;
+        let host = self.host();
+        if host.is_empty() {
+            return Err("Enter the video relay's address first: a name or IP address that points straight at this server".into());
+        }
         if held.is_none() {
-            let address = tokio::net::lookup_host((self.host.as_str(), 0))
+            let address = tokio::net::lookup_host((host.as_str(), 0))
                 .await
-                .map_err(|error| format!("The video relay's address {} could not be looked up: {error}", self.host))?
+                .map_err(|error| format!("The video relay's address {host} could not be looked up: {error}"))?
                 .map(|found| found.ip())
                 .find(|ip| ip.is_ipv4())
-                .ok_or_else(|| format!("The video relay's address {} has no IPv4 address", self.host))?;
+                .ok_or_else(|| format!("The video relay's address {host} has no IPv4 address"))?;
             let socket = tokio::net::UdpSocket::bind(("0.0.0.0", self.port)).await.map_err(|error| format!("The video relay could not listen on UDP port {}: {error}", self.port))?;
             steady(&socket);
             let made = turn::server::Server::new(ServerConfig {
@@ -396,6 +419,6 @@ impl Video {
             return None;
         }
         let (username, credential) = turn::auth::generate_long_term_credentials(&secret, Duration::from_secs(minutes * 60)).ok()?;
-        Some(json!({ "urls": [format!("turn:{}:{}?transport=udp", self.host, self.port)], "username": username, "credential": credential, "minutes": minutes }))
+        Some(json!({ "urls": [format!("turn:{}:{}?transport=udp", self.host(), self.port)], "username": username, "credential": credential, "minutes": minutes }))
     }
 }

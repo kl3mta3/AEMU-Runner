@@ -1,10 +1,10 @@
 use crate::core::{fail, items, random_hex, sha_hex, text, Core, Res};
 use serde_json::{json, Value};
 
-const REMOTE_OPS: [&str; 43] = [
+const REMOTE_OPS: [&str; 44] = [
     "state", "loginDevice", "devicePoll", "logout", "taskList", "taskSave", "taskDelete", "taskCopy", "taskRun", "taskStop", "savedList", "notifyList", "notifySave",
     "notifyDelete", "notifyTest", "historyList", "statsList", "settingsGet", "settingsSet", "deviceList", "deviceRevoke", "deviceForget", "jobStart", "jobStatus", "jobStop", "about",
-    "monitor", "cacheInfo", "cacheClear", "deviceInvite", "deviceRevokeTag", "secretSet", "blockClear", "relaySet", "repoList", "repoClone", "turnPass", "turnSet",
+    "serviceSet", "monitor", "cacheInfo", "cacheClear", "deviceInvite", "deviceRevokeTag", "secretSet", "blockClear", "relaySet", "repoList", "repoClone", "turnPass", "turnSet",
     "hookKeyPut", "hookKeyDrop", "taskPass", "ntfyPublish", "ntfyTopic",
 ];
 

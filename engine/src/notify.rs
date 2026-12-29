@@ -2,7 +2,7 @@ use crate::core::{fail, random_hex, text, Core, Res};
 use serde_json::{json, Value};
 
 pub const TRIGGERS: [&str; 8] = ["fault", "workflow_error", "repo_error", "build_success", "run_success", "repo_success", "log_on", "tasks"];
-pub const KINDS: [&str; 11] = ["email", "slack", "discord", "teams", "zoom", "telegram", "ntfy", "pushover", "webhook", "desktop", "device"];
+pub const KINDS: [&str; 12] = ["email", "slack", "discord", "teams", "zoom", "telegram", "sms", "ntfy", "pushover", "webhook", "desktop", "device"];
 
 pub type Pusher = Box<dyn Fn(String, String, String, String) + Send + Sync>;
 pub static PUSHER: std::sync::OnceLock<Pusher> = std::sync::OnceLock::new();
@@ -241,6 +241,77 @@ async fn email(dest: &Value, secret: Option<String>, trigger: &str, title: &str,
     builder.build().send(message).await.map(|_| ()).map_err(|error| error.to_string())
 }
 
+fn phone_number(given: &str) -> Result<String, String> {
+    let digits: String = given.chars().filter(|c| c.is_ascii_digit()).collect();
+    let plus = given.trim().starts_with('+');
+    if given.chars().any(|c| !(c.is_ascii_digit() || " +-().".contains(c))) {
+        return Err(format!("{} is not a phone number", given.trim()));
+    }
+    let full = if plus {
+        digits
+    } else if digits.len() == 10 {
+        format!("1{digits}")
+    } else if digits.len() == 11 && digits.starts_with('1') {
+        digits
+    } else {
+        return Err(format!("Write {} with its country code, such as +15551234567", given.trim()));
+    };
+    if full.len() < 8 || full.len() > 15 {
+        return Err(format!("{} is not a phone number", given.trim()));
+    }
+    Ok(format!("+{full}"))
+}
+
+async fn sms(http: &reqwest::Client, dest: &Value, token: String, title: &str, body: &str) -> Result<(), String> {
+    let account = text(dest, "user").trim();
+    if account.len() != 34 || !account.starts_with("AC") || !account.chars().all(|c| c.is_ascii_alphanumeric()) {
+        return Err("Enter the Twilio Account SID. It starts with AC and is 34 characters long".into());
+    }
+    let from = text(dest, "from").trim();
+    if from.is_empty() {
+        return Err("Enter the Twilio number the texts are sent from".into());
+    }
+    let service = from.len() == 34 && from.starts_with("MG") && from.chars().all(|c| c.is_ascii_alphanumeric());
+    let sender = if service { from.to_string() } else { phone_number(from)? };
+    let mut numbers = Vec::new();
+    for each in text(dest, "to").split([',', ';', '\n']).map(str::trim).filter(|each| !each.is_empty()) {
+        let number = phone_number(each)?;
+        if !numbers.contains(&number) {
+            numbers.push(number);
+        }
+    }
+    if numbers.is_empty() {
+        return Err("Enter at least one phone number to text".into());
+    }
+    let message: String = if title.starts_with("AEMU") { format!("{title}\n{body}") } else { format!("AEMU: {title}\n{body}") }.chars().take(600).collect();
+    let host = if cfg!(debug_assertions) { std::env::var("AEMU_TWILIO_HOST").unwrap_or_else(|_| "https://api.twilio.com".to_string()) } else { "https://api.twilio.com".to_string() };
+    let address = format!("{}/2010-04-01/Accounts/{account}/Messages.json", host.trim_end_matches('/'));
+    let mut failed = Vec::new();
+    for number in &numbers {
+        let form = [("To", number.as_str()), (if service { "MessagingServiceSid" } else { "From" }, sender.as_str()), ("Body", message.as_str())];
+        let sent = http.post(&address).basic_auth(account, Some(token.trim())).form(&form).timeout(std::time::Duration::from_secs(20)).send().await;
+        let shown = format!("...{}", &number[number.len().saturating_sub(4)..]);
+        match sent {
+            Ok(response) if response.status().is_success() => {}
+            Ok(response) => {
+                let status = response.status().as_u16();
+                let said: Value = response.json().await.unwrap_or(Value::Null);
+                let why: String = text(&said, "message").chars().take(160).collect();
+                if status == 401 {
+                    return Err("Twilio refused the Account SID or Auth Token".into());
+                }
+                failed.push(if why.is_empty() { format!("{shown}: Twilio answered {status}") } else { format!("{shown}: {why}") });
+            }
+            Err(error) => failed.push(format!("{shown}: {}", error.without_url())),
+        }
+    }
+    if failed.is_empty() {
+        Ok(())
+    } else {
+        Err(format!("{} of {} texts were not sent. {}", failed.len(), numbers.len(), failed.join("; ")))
+    }
+}
+
 pub async fn send(http: &reqwest::Client, dest: &Value, secret: Option<String>, extra: Option<String>, trigger: &str, title: &str, body: &str) -> Result<(), String> {
     let both = format!("{title}\n{body}");
     let need = |what: &str| secret.clone().filter(|value| !value.trim().is_empty()).ok_or_else(|| format!("Enter the {what} first"));
@@ -272,6 +343,7 @@ pub async fn send(http: &reqwest::Client, dest: &Value, secret: Option<String>, 
             }
             post(http, http.post(format!("https://api.telegram.org/bot{token}/sendMessage")).json(&json!({ "chat_id": chat, "text": both }))).await
         }
+        "sms" => sms(http, dest, need("Twilio Auth Token")?, title, body).await,
         "ntfy" => {
             let own = text(dest, "via") == "custom" || (text(dest, "via").is_empty() && !text(dest, "server").is_empty());
             let server = if own { web(text(dest, "server"))? } else { "https://ntfy.sh".to_string() };

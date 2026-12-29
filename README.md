@@ -70,7 +70,7 @@ This listens on port 4790 of the machine. Put it behind HTTPS before pairing ove
 
 ## Monitor
 
-Click **Monitor** on a runner in AEMU. It opens a window that shows what is running now, the runner's Scheduled Tasks, recent runs and paired devices. From it you can stop what is running, turn tasks on and off, run or remove them, revoke devices, clear the cache, refresh the secret, and turn the relay and the video relay on or off. Making and editing tasks stays in the Schedule tab.
+Click **Monitor** on a runner in AEMU. It opens a window that shows what is running now, the runner's Scheduled Tasks, recent runs and paired devices. From it you can stop what is running, turn tasks on and off, run or remove them, revoke devices, clear the cache, refresh the secret, and turn the relay, the video relay, the ntfy server, webhooks and direct-connection checks on or off. Each switch is remembered by the runner and takes effect at once, with no restart. Making and editing tasks stays in the Schedule tab.
 
 - **Clear the cache** deletes the runner's own copies of your repositories. Nothing on GitHub is touched. It is refused while something is running.
 - **Refresh the secret** gives the runner a new secret straight away, with no restart. Paired devices stay paired. The runner remembers the new one itself; if you later change `AEMU_SECRET_HASH` in its settings, that value takes over.
@@ -96,9 +96,9 @@ A live screen normally connects the viewer straight to GitHub's machine. On some
 
 **Set it up**
 
-1. Set `AEMU_TURN_HOST` to a name or address that points straight at this server. It must not go through a proxy such as Cloudflare, because video uses UDP and proxies do not pass it.
+1. Pick a name or address that points straight at this server. It must not go through a proxy such as Cloudflare, because video uses UDP and proxies do not pass it.
 2. Open these UDP ports to the server: `3479`, and `49160` to `49200`. On Coolify add `3479:3479/udp` and `49160-49200:49160-49200/udp` under **Ports Mappings**. With plain Docker they are already in `docker-compose.yml`.
-3. Restart the runner, then in AEMU open **Settings**, **Runners**, **Monitor** and click **Turn the video relay on**.
+3. In AEMU open **Settings**, **Runners**, **Monitor**. Under **Upkeep**, type that address in the box beside the video relay and click **Turn the video relay on**. The runner remembers the address. Setting `AEMU_TURN_HOST` on the runner fills the address in for you, but is no longer needed.
 
 **How it behaves**
 
@@ -144,7 +144,7 @@ If `AEMU_SECRET_HASH` is not set, the runner prints a pairing code in its log wh
 | `AEMU_PAIR_WRONG_TRIES` | Wrong tries before an address is blocked (default 10). Raise it while testing |
 | `AEMU_STUN_PORT` | UDP port for direct-connection checks (default 3478; 0 turns them off) |
 | `AEMU_STUN_HOST` | Name or address phones are told to use for those checks. Needed when the domain goes through a proxy such as Cloudflare |
-| `AEMU_TURN_HOST` | Makes the video relay available: a name or address that points straight at this server, not through a proxy |
+| `AEMU_TURN_HOST` | Optional. Fills in the video relay's address: a name or address that points straight at this server, not through a proxy. An address typed in the Monitor replaces it |
 | `AEMU_TURN_PORT` | UDP port the video relay listens on (default 3479) |
 | `AEMU_TURN_PORTS` | UDP port range it hands out for video, as `low-high` (default `49160-49200`) |
 | `AEMU_RELAY_KB_PER_SECOND` | Speed cap for each relayed link, each way (default 2048) |

@@ -34,8 +34,8 @@ const OPS: [&str; 26] = [
     "state", "loginDevice", "devicePoll", "logout", "taskList", "taskSave", "taskDelete", "taskCopy", "taskRun", "taskStop", "savedList", "notifyList", "notifySave",
     "notifyDelete", "notifyTest", "historyList", "statsList", "settingsGet", "settingsSet", "deviceList", "deviceRevoke", "deviceForget", "jobStart", "jobStatus", "jobStop", "about",
 ];
-const OWN_OPS: [&str; 17] = ["ntfyPublish", "ntfyTopic", "hookKeyPut", "hookKeyDrop", "taskPass", "monitor", "cacheInfo", "cacheClear", "deviceInvite", "deviceRevokeTag", "secretSet", "blockClear", "relaySet", "repoList", "repoClone", "turnPass", "turnSet"];
-const OWNER_ONLY: [&str; 9] = ["hookKeyPut", "hookKeyDrop", "deviceInvite", "deviceRevoke", "deviceRevokeTag", "secretSet", "blockClear", "relaySet", "turnSet"];
+const OWN_OPS: [&str; 18] = ["serviceSet", "ntfyPublish", "ntfyTopic", "hookKeyPut", "hookKeyDrop", "taskPass", "monitor", "cacheInfo", "cacheClear", "deviceInvite", "deviceRevokeTag", "secretSet", "blockClear", "relaySet", "repoList", "repoClone", "turnPass", "turnSet"];
+const OWNER_ONLY: [&str; 10] = ["serviceSet", "hookKeyPut", "hookKeyDrop", "deviceInvite", "deviceRevoke", "deviceRevokeTag", "secretSet", "blockClear", "relaySet", "turnSet"];
 const PASS_MINUTES: u64 = 45;
 const GIT_OPS: [&str; 24] = [
     "gitStatus", "gitDiff", "gitHistory", "gitCommitDiff", "gitCommit", "gitUndo", "gitPush", "gitPull", "gitFetch", "gitCheckout", "gitUnstash", "gitBranchNew", "gitBranchRename",
@@ -91,7 +91,10 @@ struct Runner {
     relay_recent: Mutex<HashMap<IpAddr, (Instant, u32)>>,
     stun_port: u16,
     stun_host: String,
-    video: Option<relay::Video>,
+    video: relay::Video,
+    ntfy_on: std::sync::atomic::AtomicBool,
+    hooks_on: std::sync::atomic::AtomicBool,
+    stun_on: Arc<std::sync::atomic::AtomicBool>,
 }
 
 type Shared = State<Arc<Runner>>;
@@ -410,8 +413,12 @@ async fn pair(State(runner): Shared, ConnectInfo(peer): ConnectInfo<SocketAddr>,
     answer(StatusCode::OK, json!({ "runner": runner.id, "name": runner.name, "token": format!("{id}.{made}"), "owner": owner }))
 }
 
+fn public_host() -> String {
+    public_address().and_then(|address| reqwest::Url::parse(&address).ok()).and_then(|found| found.host_str().map(String::from)).unwrap_or_default()
+}
+
 fn relay_extra(runner: &Runner, headers: &HeaderMap) -> Value {
-    if runner.stun_port == 0 {
+    if runner.stun_port == 0 || !runner.stun_on.load(std::sync::atomic::Ordering::Relaxed) {
         return json!({});
     }
     let named = if runner.stun_host.is_empty() {
@@ -553,6 +560,9 @@ async fn ntfy(
         return refuse(StatusCode::BAD_REQUEST, "Use https:// to reach this runner");
     }
     let topics: Vec<String> = given.split(',').map(String::from).collect();
+    if !runner.ntfy_on.load(std::sync::atomic::Ordering::Relaxed) {
+        return answer(StatusCode::NOT_FOUND, json!({ "code": 40401, "http": 404, "error": "page not found" }));
+    }
     if !["json", "sse", "ws"].contains(&kind.as_str()) || topics.len() > 20 || !topics.iter().all(|topic| notify::ntfy_known(&runner.core, topic)) {
         return answer(StatusCode::NOT_FOUND, json!({ "code": 40401, "http": 404, "error": "page not found" }));
     }
@@ -594,6 +604,9 @@ async fn hook(State(runner): Shared, ConnectInfo(peer): ConnectInfo<SocketAddr>,
     if !secure(&headers) {
         return refuse(StatusCode::BAD_REQUEST, "Use https:// to reach this runner");
     }
+    if !runner.hooks_on.load(std::sync::atomic::Ordering::Relaxed) {
+        return refuse(StatusCode::FORBIDDEN, "Webhooks are turned off on this runner");
+    }
     let header = |name: &str| headers.get(name).and_then(|value| value.to_str().ok()).unwrap_or("").to_string();
     let bearer = header("authorization");
     let key = if header("x-aemu-key").is_empty() { bearer.strip_prefix("Bearer ").unwrap_or("").to_string() } else { header("x-aemu-key") };
@@ -621,6 +634,9 @@ async fn api(State(runner): Shared, headers: HeaderMap, Path(name): Path<String>
         return refuse(StatusCode::NOT_FOUND, "The runner does not do that");
     }
     let given: Value = if body.is_empty() { json!({}) } else { serde_json::from_slice(&body).unwrap_or(json!({})) };
+    if name.starts_with("ntfy") && !runner.ntfy_on.load(std::sync::atomic::Ordering::Relaxed) {
+        return refuse(StatusCode::CONFLICT, "This runner's ntfy server is turned off. Turn it on in AEMU's Monitor.");
+    }
     let mut owner = true;
     if let Some(mut doc) = runner.core.db.get("device", &device) {
         owner = doc["owner"] != false;
@@ -674,9 +690,12 @@ async fn api(State(runner): Shared, headers: HeaderMap, Path(name): Path<String>
                         "moved": runner.relay.moved.load(std::sync::atomic::Ordering::Relaxed),
                         "stun": runner.stun_port
                     },
-                    "video": match &runner.video {
-                        Some(video) => json!({ "ready": true, "on": video.running(), "host": video.host, "port": video.port, "low": video.low, "high": video.high }),
-                        None => json!({ "ready": false, "on": false }),
+                    "video": { "ready": true, "on": runner.video.running(), "host": runner.video.host(), "guess": public_host(), "port": runner.video.port, "low": runner.video.low, "high": runner.video.high },
+                    "services": {
+                        "ntfy": runner.ntfy_on.load(std::sync::atomic::Ordering::Relaxed),
+                        "hooks": runner.hooks_on.load(std::sync::atomic::Ordering::Relaxed),
+                        "stun": runner.stun_on.load(std::sync::atomic::Ordering::Relaxed),
+                        "stunPort": runner.stun_port
                     },
                     "now": now
                 }),
@@ -707,20 +726,42 @@ async fn api(State(runner): Shared, headers: HeaderMap, Path(name): Path<String>
             println!("The relay was turned {} from AEMU.", if on { "on" } else { "off" });
             answer(StatusCode::OK, json!({ "on": on }))
         }
-        "turnPass" => {
-            let Some(video) = &runner.video else {
-                return refuse(StatusCode::CONFLICT, "This runner has no video relay set up");
+        "serviceSet" => {
+            let on = given["on"] == true;
+            let (setting, flag, said): (&str, &std::sync::atomic::AtomicBool, &str) = match given["name"].as_str().unwrap_or("") {
+                "ntfy" => ("ntfyOff", &runner.ntfy_on, "The ntfy server"),
+                "hooks" => ("hooksOff", &runner.hooks_on, "Webhooks"),
+                "stun" => ("stunOff", &*runner.stun_on, "Direct-connection checks"),
+                _ => return refuse(StatusCode::BAD_REQUEST, "Choose what to turn on or off"),
             };
+            if runner.core.db.set_setting(setting, &json!(!on)).is_err() {
+                return refuse(StatusCode::INTERNAL_SERVER_ERROR, "The runner could not save that");
+            }
+            flag.store(on, std::sync::atomic::Ordering::Relaxed);
+            println!("{said} turned {} from AEMU.", if on { "on" } else { "off" });
+            answer(StatusCode::OK, json!({ "on": on }))
+        }
+        "turnPass" => {
+            let video = &runner.video;
             match video.pass(PASS_MINUTES) {
                 Some(found) => answer(StatusCode::OK, found),
                 None => refuse(StatusCode::CONFLICT, "This runner's video relay is turned off"),
             }
         }
         "turnSet" => {
-            let Some(video) = &runner.video else {
-                return refuse(StatusCode::CONFLICT, "This runner has no video relay set up. Set AEMU_TURN_HOST on the runner to an address that points straight at the server, open its UDP ports, and restart it.");
-            };
+            let video = &runner.video;
             let on = given["on"] == true;
+            if let Some(host) = given["host"].as_str() {
+                let host = host.trim().trim_start_matches("https://").trim_start_matches("http://");
+                let host = host.split('/').next().unwrap_or("").trim().to_string();
+                if host.is_empty() || host.len() > 253 || !host.chars().all(|c| c.is_ascii_alphanumeric() || ".-:".contains(c)) {
+                    return refuse(StatusCode::BAD_REQUEST, "Enter a name or IP address that points straight at this server, such as turn.example.com or 203.0.113.10");
+                }
+                if runner.core.db.set_setting("videoHost", &json!(host)).is_err() {
+                    return refuse(StatusCode::INTERNAL_SERVER_ERROR, "The runner could not save that");
+                }
+                video.rehost(host).await;
+            }
             if on {
                 if let Err(error) = video.start().await {
                     return refuse(StatusCode::CONFLICT, &error);
@@ -917,19 +958,21 @@ async fn main() {
             (low >= 1024 && high >= low).then_some((low, high))
         })
         .unwrap_or((49160, 49200));
-    let video = (!turn_host.is_empty()).then(|| relay::Video::new(turn_host.clone(), turn_port, turn_low, turn_high));
-    let mut video_said = "not set up (set AEMU_TURN_HOST to use it)".to_string();
-    if let Some(found) = &video {
+    let turn_host = core.db.setting("videoHost").and_then(|found| found.as_str().map(String::from)).filter(|found| !found.is_empty()).unwrap_or(turn_host);
+    let video = relay::Video::new(turn_host.clone(), turn_port, turn_low, turn_high);
+    let mut video_said = format!("off, with no address yet. Turn it on in AEMU's Monitor and give it an address that points straight at this server. It needs UDP port {turn_port} and ports {turn_low} to {turn_high}");
+    if !turn_host.is_empty() {
         video_said = format!("set up at {turn_host}, UDP port {turn_port} and ports {turn_low} to {turn_high}, turned off (turn it on in AEMU's Monitor)");
         if core.db.setting("videoOn") == Some(json!(true)) {
-            match found.start().await {
+            match video.start().await {
                 Ok(()) => video_said = format!("on at {turn_host}, UDP port {turn_port} and ports {turn_low} to {turn_high}"),
                 Err(error) => video_said = format!("could not start: {error}"),
             }
         }
     }
+    let stun_on = Arc::new(std::sync::atomic::AtomicBool::new(core.db.setting("stunOff") != Some(json!(true))));
     if stun_port != 0 {
-        tokio::spawn(relay::stun(stun_port));
+        tokio::spawn(relay::stun(stun_port, stun_on.clone()));
     }
     let limits = !["off", "0", "false", "no"].contains(&std::env::var("AEMU_PAIR_LIMITS").unwrap_or_default().trim().to_lowercase().as_str());
     let per_minute: usize = std::env::var("AEMU_PAIR_TRIES_PER_MINUTE").ok().and_then(|given| given.trim().parse().ok()).filter(|given| *given > 0).unwrap_or(TRIES_A_MINUTE);
@@ -960,6 +1003,9 @@ async fn main() {
         stun_port,
         stun_host: std::env::var("AEMU_STUN_HOST").unwrap_or_default().trim().to_string(),
         video,
+        ntfy_on: std::sync::atomic::AtomicBool::new(core.db.setting("ntfyOff") != Some(json!(true))),
+        hooks_on: std::sync::atomic::AtomicBool::new(core.db.setting("hooksOff") != Some(json!(true))),
+        stun_on,
     });
     let runner_relay_on = runner.relay_on.load(std::sync::atomic::Ordering::Relaxed);
     let hops_now = runner.hops.load(std::sync::atomic::Ordering::Relaxed);
@@ -975,7 +1021,7 @@ async fn main() {
         }
         (false, None) => format!("Proxies in front of this runner: assuming {hops_now}. Set AEMU_PUBLIC_URL to this runner's public address to have it measured, or AEMU_PROXIES to fix it by hand."),
     };
-    let app = Router::new().route("/health", get(health)).route("/pair", post(pair)).route("/relay", get(relay_ws)).route("/api/:name", post(api)).route("/v1/health", get(|| async { answer(StatusCode::OK, json!({ "healthy": true })) })).route("/:topics/:kind", get(ntfy)).route("/hook", axum::routing::any(hook)).route("/hook/*rest", axum::routing::any(hook)).with_state(runner);
+    let app = Router::new().route("/health", get(health)).route("/pair", post(pair)).route("/relay", get(relay_ws)).route("/api/:name", post(api)).route("/v1/health", get(|| async { answer(StatusCode::OK, json!({ "healthy": true })) })).route("/:topics/:kind", get(ntfy)).route("/hook", axum::routing::any(hook)).route("/hook/*rest", axum::routing::any(hook)).with_state(runner.clone());
     let listener = match tokio::net::TcpListener::bind(("0.0.0.0", port)).await {
         Ok(found) => found,
         Err(error) => {
@@ -993,7 +1039,12 @@ async fn main() {
     }
     println!("{hops_said}");
     println!("Video relay: {video_said}.");
-    println!("Relay: {}. Direct-connection checks: {}.", if runner_relay_on { "on" } else { "off (turn it on in AEMU's Monitor)" }, if stun_port == 0 { "off".to_string() } else { format!("UDP port {stun_port}") });
+    println!(
+        "ntfy server: {}. Webhooks: {}.",
+        if runner.ntfy_on.load(std::sync::atomic::Ordering::Relaxed) { "on" } else { "off (turn it on in AEMU's Monitor)" },
+        if runner.hooks_on.load(std::sync::atomic::Ordering::Relaxed) { "on" } else { "off (turn them on in AEMU's Monitor)" }
+    );
+    println!("Relay: {}. Direct-connection checks: {}.", if runner_relay_on { "on" } else { "off (turn it on in AEMU's Monitor)" }, if stun_port == 0 { "off".to_string() } else if !runner.stun_on.load(std::sync::atomic::Ordering::Relaxed) { "off (turn them on in AEMU's Monitor)".to_string() } else { format!("UDP port {stun_port}") });
     if by_secret {
         println!("Pairing: with this runner's secret. In AEMU open Settings, Runners, click +, and enter this runner's address and the secret.");
         println!("No pairing code is printed while a secret is set.");
