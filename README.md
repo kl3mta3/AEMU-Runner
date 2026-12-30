@@ -128,12 +128,26 @@ A paired device can ask the runner to clone a repository (`repoClone`), list the
 
 If `AEMU_SECRET_HASH` is not set, the runner prints a pairing code in its log when it starts, such as `ABCD-1234`. It works once and for 30 minutes. In AEMU choose **The pairing code from the runner's log**. You can give such a runner a secret later from its Monitor.
 
+## Two runners on one server
+
+Two runners cannot share the same ports. Give the second one its own by setting these four where its other settings are, each to a value the first runner does not use:
+
+```
+AEMU_HOST_PORT=4791
+AEMU_STUN_PORT=3480
+AEMU_TURN_PORT=3481
+AEMU_TURN_PORTS=49201-49240
+```
+
+Open the same UDP ports to the server if you use direct-connection checks or the video relay on that runner. If a deployment stops with "port is already allocated", this is the cause. The runner prints the ports it uses in its log when it starts, on the line that begins with "Ports:", and AEMU shows the same line on the runner's Monitor. Docker claims the ports before the runner starts, so the runner cannot pick free ones by itself.
+
 ## Settings (environment variables)
 
 | Name | What it does |
 |---|---|
 | `AEMU_NAME` | The name shown in AEMU |
 | `AEMU_PORT` | Port to listen on (default 4790) |
+| `AEMU_HOST_PORT` | With `docker-compose.yml`: the port on the server that leads to the runner (default 4790) |
 | `AEMU_HOME` | Where it keeps its data (default `/data`; keep this on a volume) |
 | `AEMU_SECRET_HASH` | The hash of the runner's secret. AEMU makes the line for you with **Generate** |
 | `AEMU_PAIR_CODE` | Only used when no secret is set: your own pairing code, at least 8 letters or numbers |

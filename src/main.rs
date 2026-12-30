@@ -90,6 +90,8 @@ struct Runner {
     relay_on: std::sync::atomic::AtomicBool,
     relay_recent: Mutex<HashMap<IpAddr, (Instant, u32)>>,
     stun_port: u16,
+    port: u16,
+    host_port: Option<u16>,
     stun_host: String,
     video: relay::Video,
     ntfy_on: std::sync::atomic::AtomicBool,
@@ -697,6 +699,14 @@ async fn api(State(runner): Shared, headers: HeaderMap, Path(name): Path<String>
                         "stun": runner.stun_on.load(std::sync::atomic::Ordering::Relaxed),
                         "stunPort": runner.stun_port
                     },
+                    "ports": {
+                        "web": runner.port,
+                        "host": runner.host_port,
+                        "stun": runner.stun_port,
+                        "video": runner.video.port,
+                        "low": runner.video.low,
+                        "high": runner.video.high
+                    },
                     "now": now
                 }),
             )
@@ -918,6 +928,7 @@ async fn main() {
     };
     let name = std::env::var("AEMU_NAME").ok().filter(|given| !given.trim().is_empty()).unwrap_or_else(|| "AEMU runner".to_string());
     let port: u16 = std::env::var("AEMU_PORT").ok().and_then(|given| given.parse().ok()).unwrap_or(4790);
+    let host_port: Option<u16> = std::env::var("AEMU_HOST_PORT").ok().and_then(|given| given.trim().parse().ok());
     let _ = core.call("state", json!({})).await;
     if !core.signed_in() {
         if let Ok(token) = std::env::var("AEMU_GITHUB_TOKEN") {
@@ -1001,6 +1012,8 @@ async fn main() {
         relay_on: std::sync::atomic::AtomicBool::new(core.db.setting("relayOff") != Some(json!(true))),
         relay_recent: Mutex::new(HashMap::new()),
         stun_port,
+        port,
+        host_port,
         stun_host: std::env::var("AEMU_STUN_HOST").unwrap_or_default().trim().to_string(),
         video,
         ntfy_on: std::sync::atomic::AtomicBool::new(core.db.setting("ntfyOff") != Some(json!(true))),
@@ -1030,6 +1043,14 @@ async fn main() {
         }
     };
     println!("AEMU runner \"{name}\" ({id}) is listening on port {port}.");
+    println!(
+        "Ports: web {}, direct-connection checks {}, video relay UDP {turn_port} and UDP {turn_low}-{turn_high}.",
+        match host_port {
+            Some(outer) if outer != port => format!("{outer} on the server (port {port} inside the container)"),
+            _ => port.to_string(),
+        },
+        if stun_port == 0 { "none".to_string() } else { format!("UDP {stun_port}") }
+    );
     println!("Signed in to GitHub: {}.", if core.signed_in() { "yes" } else { "not yet (sign it in from AEMU after pairing)" });
     println!("Paired devices: {}.", core.db.list("device").len());
     if limits {

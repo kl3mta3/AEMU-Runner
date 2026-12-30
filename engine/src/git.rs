@@ -1025,6 +1025,36 @@ fn squash(ctx: &Ctx) -> Res {
     Ok(json!({}))
 }
 
+pub fn brief(ctx: &Ctx, refresh: bool) -> Value {
+    let Ok(repo) = Repository::open(&ctx.path) else { return json!({ "missing": true }) };
+    if refresh {
+        let wants_git = !needs(&repo).is_empty();
+        let _ = match ctx.git.as_deref().filter(|_| wants_git) {
+            Some(git) => run_git(ctx, git, &["fetch", "--prune", "origin"]).map(|_| ()),
+            None => fetch_in(&repo, ctx),
+        };
+    }
+    let branch = current(&repo);
+    let mut options = StatusOptions::new();
+    options.include_untracked(true).recurse_untracked_dirs(false).include_ignored(false).exclude_submodules(true);
+    let changes = repo.statuses(Some(&mut options)).map(|found| found.iter().filter(|entry| kind(entry.status()).is_some()).count()).unwrap_or(0);
+    let mut ahead = unpushed(&repo, 1000).len();
+    let mut behind = 0;
+    if let (Some(name), Some(local)) = (&branch, head_oid(&repo)) {
+        if let Ok(found) = repo.find_branch(name, BranchType::Local) {
+            if let Ok(other) = found.upstream() {
+                if let Some(target) = other.get().target() {
+                    if let Ok((a, b)) = repo.graph_ahead_behind(local, target) {
+                        ahead = a;
+                        behind = b;
+                    }
+                }
+            }
+        }
+    }
+    json!({ "branch": branch, "changes": changes, "ahead": ahead, "behind": behind })
+}
+
 pub fn run(op: &str, ctx: &Ctx, body: &Value) -> Res {
     let wants_git = Repository::open(&ctx.path).map(|repo| !needs(&repo).is_empty()).unwrap_or(false);
     let git = if wants_git { ctx.git.as_deref() } else { None };

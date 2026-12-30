@@ -49,7 +49,17 @@ fn signed_out() -> Fail {
 
 impl From<reqwest::Error> for Fail {
     fn from(error: reqwest::Error) -> Fail {
-        Fail { status: 502, message: format!("Could not reach GitHub: {}", error.without_url()) }
+        let mut why = String::new();
+        let mut inner = std::error::Error::source(&error);
+        while let Some(found) = inner {
+            let text = found.to_string();
+            if !why.contains(&text) {
+                why.push_str(": ");
+                why.push_str(&text);
+            }
+            inner = found.source();
+        }
+        Fail { status: 502, message: format!("Could not reach GitHub: {}{}", error.without_url(), why) }
     }
 }
 
@@ -978,6 +988,330 @@ fn live_plan(source: &str, wanted: Option<Vec<String>>, kinds: &Value) -> Result
     }))
 }
 
+fn yaml_text(value: &serde_yaml::Value) -> String {
+    serde_yaml::to_string(value).unwrap_or_default().trim_end().to_string()
+}
+
+fn yaml_plain(value: &serde_yaml::Value) -> Option<String> {
+    match value {
+        serde_yaml::Value::String(text) => Some(text.clone()),
+        serde_yaml::Value::Number(number) => Some(number.to_string()),
+        serde_yaml::Value::Bool(flag) => Some(flag.to_string()),
+        _ => None,
+    }
+}
+
+fn yaml_names(value: Option<&serde_yaml::Value>) -> Option<Vec<String>> {
+    match value {
+        None | Some(serde_yaml::Value::Null) => Some(Vec::new()),
+        Some(serde_yaml::Value::Sequence(list)) => list.iter().map(yaml_plain).collect(),
+        Some(other) => yaml_plain(other).map(|one| vec![one]),
+    }
+}
+
+fn yaml_only(map: &serde_yaml::Mapping, allowed: &[&str]) -> bool {
+    map.keys().all(|key| key.as_str().map(|name| allowed.contains(&name)).unwrap_or(false))
+}
+
+fn import_step(step: &serde_yaml::Value) -> Value {
+    let raw = || json!({ "type": "yaml", "text": yaml_text(step) });
+    let Some(map) = step.as_mapping() else { return raw() };
+    let get = |name: &str| map.get(name);
+    let title = get("name").and_then(yaml_plain).unwrap_or_default();
+    let mut when = "ok";
+    if let Some(given) = get("if") {
+        let said = yaml_plain(given).unwrap_or_default();
+        let bare = said.trim().trim_start_matches("${{").trim_end_matches("}}").trim().to_string();
+        when = match bare.as_str() {
+            "always()" => "always",
+            "failure()" => "failed",
+            "success()" => "ok",
+            _ => return raw(),
+        };
+    }
+    let on_fail = match get("continue-on-error") {
+        None => "stop",
+        Some(serde_yaml::Value::Bool(true)) => "continue",
+        Some(serde_yaml::Value::Bool(false)) => "stop",
+        Some(_) => return raw(),
+    };
+    if let Some(run) = get("run").and_then(|run| run.as_str()) {
+        if !yaml_only(map, &["name", "run", "shell", "working-directory", "if", "continue-on-error"]) {
+            return raw();
+        }
+        let shell = get("shell").and_then(yaml_plain).unwrap_or_else(|| "bash".to_string());
+        if !["bash", "pwsh", "python"].contains(&shell.as_str()) || get("shell").is_none() {
+            return raw();
+        }
+        return json!({ "type": "run", "title": title, "when": when, "onFail": on_fail, "shell": shell, "text": run.trim_end(), "folder": get("working-directory").and_then(yaml_plain).unwrap_or_default() });
+    }
+    let Some(uses) = get("uses").and_then(|uses| uses.as_str()) else { return raw() };
+    if !yaml_only(map, &["name", "uses", "with", "if", "continue-on-error"]) {
+        return raw();
+    }
+    let empty = serde_yaml::Mapping::new();
+    let with = match get("with") {
+        None | Some(serde_yaml::Value::Null) => &empty,
+        Some(serde_yaml::Value::Mapping(with)) => with,
+        Some(_) => return raw(),
+    };
+    if uses.starts_with("actions/checkout@") && yaml_only(with, &["fetch-depth", "submodules"]) {
+        let history = with.get("fetch-depth").and_then(yaml_plain).map(|depth| depth == "0");
+        let subs = with.get("submodules").and_then(yaml_plain).map(|subs| subs == "recursive" || subs == "true");
+        if history.is_some() || with.get("fetch-depth").is_none() {
+            return json!({ "type": "checkout", "title": if title == "Get the code" { String::new() } else { title }, "when": when, "onFail": on_fail, "history": history.unwrap_or(false), "submodules": subs.unwrap_or(false) });
+        }
+    }
+    let mut pairs = Vec::new();
+    for (key, value) in with {
+        let (Some(key), Some(value)) = (key.as_str(), yaml_plain(value)) else { return raw() };
+        if value.contains('\n') {
+            return raw();
+        }
+        pairs.push(json!({ "key": key, "value": value }));
+    }
+    json!({ "type": "uses", "title": title, "when": when, "onFail": on_fail, "action": uses, "with": pairs })
+}
+
+fn workflow_import(content: &str) -> Res {
+    let parsed: serde_yaml::Value = serde_yaml::from_str(content).map_err(|error| fail(format!("This action file could not be read: {error}")))?;
+    let top = parsed.as_mapping().ok_or_else(|| fail("This action file is empty."))?;
+    let mut notes: Vec<String> = Vec::new();
+    let mut on = json!({ "manual": false, "inputs": [], "push": false, "pushBranches": "", "pushPaths": "", "tags": false, "tagNames": "", "pr": false, "timer": false, "timerKind": "cron", "cron": "", "timerTime": "02:00", "timerDay": 1, "release": false, "after": false, "afterNames": "", "afterResult": "any", "called": false, "extra": "" });
+    let mut extra_on = serde_yaml::Mapping::new();
+    let mut extra_top = serde_yaml::Mapping::new();
+    let mut permissions = String::new();
+    let mut jobs_out: Vec<Value> = Vec::new();
+    let mut name = String::new();
+    let triggers = |on: &mut Value, extra: &mut serde_yaml::Mapping, key: &str, value: &serde_yaml::Value| {
+        let blank = value.is_null() || value.as_mapping().map(|map| map.is_empty()).unwrap_or(false);
+        let keep = |extra: &mut serde_yaml::Mapping| {
+            extra.insert(serde_yaml::Value::String(key.to_string()), value.clone());
+        };
+        match key {
+            "workflow_dispatch" => {
+                let empty = serde_yaml::Mapping::new();
+                let map = value.as_mapping().unwrap_or(&empty);
+                if !yaml_only(map, &["inputs"]) {
+                    return keep(extra);
+                }
+                let mut inputs = Vec::new();
+                for (input, spec) in map.get("inputs").and_then(|inputs| inputs.as_mapping()).unwrap_or(&empty) {
+                    let (Some(input), Some(spec)) = (input.as_str(), spec.as_mapping()) else { return keep(extra) };
+                    if !yaml_only(spec, &["description", "type", "default", "options", "required"]) || spec.get("required").and_then(|flag| flag.as_bool()) == Some(true) {
+                        return keep(extra);
+                    }
+                    let kind = spec.get("type").and_then(yaml_plain).unwrap_or_else(|| "string".to_string());
+                    let about = spec.get("description").and_then(yaml_plain).unwrap_or_default();
+                    let default = spec.get("default").and_then(yaml_plain).unwrap_or_default();
+                    inputs.push(match kind.as_str() {
+                        "boolean" => json!({ "name": input, "about": about, "kind": "tick", "value": default == "true" }),
+                        "choice" => json!({ "name": input, "about": about, "kind": "choice", "value": default, "options": yaml_names(spec.get("options")).unwrap_or_default().join(", ") }),
+                        "string" => json!({ "name": input, "about": about, "kind": "text", "value": default }),
+                        _ => return keep(extra),
+                    });
+                }
+                on["manual"] = json!(true);
+                on["inputs"] = json!(inputs);
+            }
+            "push" => {
+                let empty = serde_yaml::Mapping::new();
+                let map = value.as_mapping().unwrap_or(&empty);
+                let (Some(branches), Some(paths), Some(tags)) = (yaml_names(map.get("branches")), yaml_names(map.get("paths")), yaml_names(map.get("tags"))) else { return keep(extra) };
+                if !yaml_only(map, &["branches", "paths", "tags"]) {
+                    return keep(extra);
+                }
+                if map.get("tags").is_some() {
+                    on["tags"] = json!(true);
+                    on["tagNames"] = json!(tags.join(", "));
+                }
+                if map.get("tags").is_none() || map.get("branches").is_some() {
+                    on["push"] = json!(true);
+                    on["pushBranches"] = json!(branches.iter().filter(|branch| branch.as_str() != "**").cloned().collect::<Vec<_>>().join(", "));
+                }
+                on["pushPaths"] = json!(paths.join(", "));
+            }
+            "pull_request" if blank => on["pr"] = json!(true),
+            "workflow_call" if blank => on["called"] = json!(true),
+            "release" => {
+                let types = value.as_mapping().and_then(|map| if yaml_only(map, &["types"]) { yaml_names(map.get("types")) } else { None });
+                if types == Some(vec!["published".to_string()]) {
+                    on["release"] = json!(true);
+                } else {
+                    keep(extra);
+                }
+            }
+            "schedule" => {
+                let crons: Option<Vec<String>> = value.as_sequence().map(|list| list.iter().filter_map(|each| each.get("cron").and_then(yaml_plain)).collect());
+                match crons {
+                    Some(found) if found.len() == 1 && value.as_sequence().map(|list| list.len()) == Some(1) => {
+                        on["timer"] = json!(true);
+                        on["cron"] = json!(found[0]);
+                    }
+                    _ => keep(extra),
+                }
+            }
+            "workflow_run" => {
+                let map = value.as_mapping();
+                let names = map.and_then(|map| yaml_names(map.get("workflows")));
+                let done = map.and_then(|map| yaml_names(map.get("types"))) == Some(vec!["completed".to_string()]);
+                match (map, names) {
+                    (Some(map), Some(names)) if done && yaml_only(map, &["workflows", "types"]) && !names.is_empty() => {
+                        on["after"] = json!(true);
+                        on["afterNames"] = json!(names.join(", "));
+                    }
+                    _ => keep(extra),
+                }
+            }
+            _ => keep(extra),
+        }
+    };
+    for (key, value) in top {
+        let key_name = match key {
+            serde_yaml::Value::String(text) => text.clone(),
+            serde_yaml::Value::Bool(true) => "on".to_string(),
+            _ => continue,
+        };
+        match key_name.as_str() {
+            "name" => name = yaml_plain(value).unwrap_or_default(),
+            "on" => match value {
+                serde_yaml::Value::Mapping(map) => {
+                    for (event, spec) in map {
+                        if let Some(event) = event.as_str() {
+                            triggers(&mut on, &mut extra_on, event, spec);
+                        }
+                    }
+                }
+                other => {
+                    for event in yaml_names(Some(other)).unwrap_or_default() {
+                        triggers(&mut on, &mut extra_on, &event, &serde_yaml::Value::Null);
+                    }
+                }
+            },
+            "permissions" => permissions = yaml_text(value),
+            "jobs" => {
+                let Some(jobs) = value.as_mapping() else { continue };
+                for (job_key, job) in jobs {
+                    let (Some(job_key), Some(job)) = (job_key.as_str(), job.as_mapping()) else { continue };
+                    let mut extra = serde_yaml::Mapping::new();
+                    let mut made = json!({ "key": job_key, "name": "", "machine": "ubuntu-latest", "machineRaw": "", "labels": "", "minutes": 360, "needs": [], "environment": "", "matrix": [], "failFast": true, "steps": [], "extra": "" });
+                    if job.get("uses").is_some() {
+                        notes.push(format!("The job {job_key} calls another workflow, which the builder cannot show. It was left out; add it back by hand if you save."));
+                        continue;
+                    }
+                    for (part, given) in job {
+                        let Some(part) = part.as_str() else { continue };
+                        match part {
+                            "name" => made["name"] = json!(yaml_plain(given).unwrap_or_default()),
+                            "timeout-minutes" => match given.as_u64() {
+                                Some(minutes) => made["minutes"] = json!(minutes.clamp(1, 360)),
+                                None => {
+                                    extra.insert(serde_yaml::Value::String(part.to_string()), given.clone());
+                                }
+                            },
+                            "needs" => made["needs"] = json!(yaml_names(Some(given)).unwrap_or_default()),
+                            "environment" => match yaml_plain(given) {
+                                Some(place) => made["environment"] = json!(place),
+                                None => {
+                                    extra.insert(serde_yaml::Value::String(part.to_string()), given.clone());
+                                }
+                            },
+                            "runs-on" => match given {
+                                serde_yaml::Value::String(machine) if machine.trim() == "${{ matrix.os }}" => made["machine"] = json!("@matrix"),
+                                serde_yaml::Value::String(machine) if !machine.contains("${{") => made["machine"] = json!(machine),
+                                serde_yaml::Value::Sequence(list) if list.first().and_then(|first| first.as_str()) == Some("self-hosted") && list.iter().all(|each| each.as_str().is_some()) => {
+                                    made["machine"] = json!("@self");
+                                    made["labels"] = json!(list.iter().skip(1).filter_map(|each| each.as_str()).collect::<Vec<_>>().join(", "));
+                                }
+                                other => {
+                                    made["machine"] = json!("@raw");
+                                    made["machineRaw"] = json!(serde_json::to_string(&serde_json::to_value(other).unwrap_or(Value::Null)).unwrap_or_default());
+                                }
+                            },
+                            "strategy" => {
+                                let simple = given.as_mapping().filter(|map| yaml_only(map, &["matrix", "fail-fast"])).and_then(|map| {
+                                    let matrix = map.get("matrix")?.as_mapping()?;
+                                    let mut parts = Vec::new();
+                                    for (dim, values) in matrix {
+                                        let values: Vec<String> = values.as_sequence()?.iter().map(yaml_plain).collect::<Option<Vec<_>>>()?;
+                                        let dim = dim.as_str()?;
+                                        if dim == "include" || dim == "exclude" {
+                                            return None;
+                                        }
+                                        parts.push(json!({ "name": dim, "values": values.join(", ") }));
+                                    }
+                                    Some((parts, map.get("fail-fast").and_then(|flag| flag.as_bool()).unwrap_or(true)))
+                                });
+                                match simple {
+                                    Some((parts, fast)) => {
+                                        made["matrix"] = json!(parts);
+                                        made["failFast"] = json!(fast);
+                                    }
+                                    None => {
+                                        extra.insert(serde_yaml::Value::String(part.to_string()), given.clone());
+                                    }
+                                }
+                            }
+                            "steps" => made["steps"] = Value::Array(given.as_sequence().map(|steps| steps.iter().map(import_step).collect()).unwrap_or_default()),
+                            _ => {
+                                extra.insert(serde_yaml::Value::String(part.to_string()), given.clone());
+                            }
+                        }
+                    }
+                    if made["machine"] == "@matrix" && !items(&made, "matrix").iter().any(|part| part["name"] == "os") {
+                        made["machine"] = json!("@raw");
+                        made["machineRaw"] = json!("${{ matrix.os }}");
+                    }
+                    if !extra.is_empty() {
+                        made["extra"] = json!(yaml_text(&serde_yaml::Value::Mapping(extra)));
+                    }
+                    jobs_out.push(made);
+                }
+            }
+            _ => {
+                extra_top.insert(serde_yaml::Value::String(key_name), value.clone());
+            }
+        }
+    }
+    if !extra_on.is_empty() {
+        on["extra"] = json!(yaml_text(&serde_yaml::Value::Mapping(extra_on)));
+    }
+    if jobs_out.is_empty() {
+        return Err(fail("This action file has no jobs the builder can show."));
+    }
+    notes.push("This action was not made in the builder, so AEMU read what it could. Anything it did not recognise is kept as a Custom step or in a box of extra settings, and comments in the file are lost when you save.".to_string());
+    Ok(json!({ "name": name, "on": on, "rawPermissions": permissions, "extraTop": if extra_top.is_empty() { String::new() } else { yaml_text(&serde_yaml::Value::Mapping(extra_top)) }, "jobs": jobs_out, "notes": notes }))
+}
+
+fn workflow_check(content: &str) -> Value {
+    let parsed: serde_yaml::Value = match serde_yaml::from_str(content) {
+        Ok(parsed) => parsed,
+        Err(error) => {
+            let line = error.location().map(|at| at.line()).unwrap_or(0);
+            return json!({ "ok": false, "line": line, "text": format!("The action file is not valid{}: {error}", if line > 0 { format!(" at line {line}") } else { String::new() }) });
+        }
+    };
+    let Some(top) = parsed.as_mapping() else { return json!({ "ok": false, "line": 0, "text": "The action file is empty." }) };
+    let has = |name: &str| top.iter().any(|(key, _)| key.as_str() == Some(name) || (name == "on" && key.as_bool() == Some(true)));
+    if !has("on") {
+        return json!({ "ok": false, "line": 0, "text": "The action file does not say when it runs." });
+    }
+    let jobs = top.iter().find(|(key, _)| key.as_str() == Some("jobs")).and_then(|(_, value)| value.as_mapping());
+    let Some(jobs) = jobs.filter(|jobs| !jobs.is_empty()) else { return json!({ "ok": false, "line": 0, "text": "The action file has no jobs." }) };
+    for (name, job) in jobs {
+        let steps = job.get("steps").and_then(|steps| steps.as_sequence());
+        if job.get("uses").is_none() && steps.map(|steps| steps.is_empty()).unwrap_or(true) {
+            return json!({ "ok": false, "line": 0, "text": format!("The job {} has no steps.", name.as_str().unwrap_or("")) });
+        }
+        for (at, step) in steps.into_iter().flatten().enumerate() {
+            if !step.is_mapping() || (step.get("uses").is_none() && step.get("run").is_none()) {
+                return json!({ "ok": false, "line": 0, "text": format!("Step {} needs either commands to run or an action to use.", at + 1) });
+            }
+        }
+    }
+    json!({ "ok": true })
+}
+
 fn items_yaml(value: &serde_yaml::Value) -> usize {
     value.as_sequence().map(Vec::len).unwrap_or(0)
 }
@@ -1318,6 +1652,10 @@ impl Core {
             "liveAddPlan" => self.live_add_plan(&body).await,
             "liveAddPush" => self.live_add_push(&body).await,
             "install" => self.install(&body).await,
+            "repoFiles" => self.repo_files(&body).await,
+            "workflowCheck" => Ok(workflow_check(text(&body, "content"))),
+            "workflowText" => self.workflow_text(&body).await,
+            "workflowImport" => workflow_import(text(&body, "content")),
             "start" => self.start(&body).await,
             "runs" => self.runs(&body).await,
             "runsAll" => self.runs_all(&body).await,
@@ -1896,11 +2234,37 @@ impl Core {
         Ok(crate::git::Ctx { path, token, name, email, git: crate::git::find_git() })
     }
 
+    async fn git_local(&self, body: &Value) -> Res {
+        use futures_util::StreamExt;
+        let refresh = body["refresh"] == true;
+        let known: Vec<String> = self.session.lock().unwrap().config.clones.keys().cloned().collect();
+        let mut places = Vec::new();
+        for repo in known {
+            if let Some(path) = self.clone_path(&repo) {
+                places.push((repo, self.git_ctx(path)?));
+            }
+        }
+        let mut list: Vec<Value> = futures_util::stream::iter(places.into_iter().map(|(repo, ctx)| async move {
+            let path = ctx.path.to_string_lossy().to_string();
+            let mut found = tokio::task::spawn_blocking(move || crate::git::brief(&ctx, refresh)).await.unwrap_or_else(|_| json!({ "missing": true }));
+            found["repo"] = json!(repo);
+            found["path"] = json!(path);
+            found
+        }))
+        .buffer_unordered(4)
+        .collect()
+        .await;
+        list.retain(|each| each["missing"] != true);
+        list.sort_by(|a, b| text(a, "repo").cmp(text(b, "repo")));
+        Ok(Value::Array(list))
+    }
+
     pub(crate) async fn git(&self, name: &str, body: &Value) -> Res {
         self.fresh().await?;
         match name {
             "gitLocate" => return self.git_locate(body).await,
             "gitClone" => return self.git_clone(body).await,
+            "gitLocal" => return self.git_local(body).await,
             _ => {}
         }
         let repo = need_repo(body)?;
@@ -2111,6 +2475,20 @@ impl Core {
         }))
     }
 
+    async fn workflow_text(&self, body: &Value) -> Res {
+        let repo = need_repo(body)?;
+        let file = text(body, "file");
+        if !workflow_file(file) {
+            return Err(fail("Pick a workflow first"));
+        }
+        let branch = text(body, "ref");
+        let query = if branch_ok(branch) { format!("?ref={}", urlencoding::encode(branch)) } else { String::new() };
+        let found = self.gh(Method::GET, &format!("/repos/{repo}/contents/.github/workflows/{file}{query}"), None).await?;
+        let packed: String = found["content"].as_str().unwrap_or("").chars().filter(|c| !c.is_whitespace()).collect();
+        let bytes = base64::engine::general_purpose::STANDARD.decode(packed).unwrap_or_default();
+        Ok(json!({ "content": String::from_utf8_lossy(&bytes) }))
+    }
+
     async fn workflow(&self, body: &Value) -> Res {
         let repo = need_repo(body)?;
         let file = text(body, "file");
@@ -2188,6 +2566,19 @@ impl Core {
         }
     }
 
+    async fn repo_files(&self, body: &Value) -> Res {
+        let repo = need_repo(body)?;
+        let branch = text(body, "ref");
+        let query = if branch_ok(branch) { format!("?ref={}", urlencoding::encode(branch)) } else { String::new() };
+        let found = match self.gh(Method::GET, &format!("/repos/{repo}/contents{query}"), None).await {
+            Ok(found) => found,
+            Err(error) if error.status == 404 => json!([]),
+            Err(error) => return Err(error),
+        };
+        let list: Vec<Value> = found.as_array().cloned().unwrap_or_default().iter().map(|each| json!({ "name": each["name"], "folder": each["type"] == "dir" })).collect();
+        Ok(Value::Array(list))
+    }
+
     pub(crate) async fn install(&self, body: &Value) -> Res {
         let repo = need_repo(body)?;
         let named = text(body, "name");
@@ -2199,8 +2590,15 @@ impl Core {
             Some(given) if !given.is_empty() => given.to_string(),
             _ => session_yaml(),
         };
-        let info = self.gh(Method::GET, &format!("/repos/{repo}"), None).await?;
-        let branch = info["default_branch"].as_str().unwrap_or("main").to_string();
+        let wanted = text(body, "branch");
+        let branch = if wanted.is_empty() {
+            let info = self.gh(Method::GET, &format!("/repos/{repo}"), None).await?;
+            info["default_branch"].as_str().unwrap_or("main").to_string()
+        } else if branch_ok(wanted) {
+            wanted.to_string()
+        } else {
+            return Err(fail("That branch name cannot be used"));
+        };
         let target = format!("/repos/{repo}/contents/.github/workflows/{file}");
         let existing = match self.gh(Method::GET, &format!("{target}?ref={}", urlencoding::encode(&branch)), None).await {
             Ok(found) => found["sha"].as_str().map(String::from),
