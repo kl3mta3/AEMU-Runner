@@ -898,13 +898,13 @@ impl Core {
                     let title = if run["display_title"].is_string() { run["display_title"].clone() } else { run["name"].clone() };
                     let name = title.as_str().unwrap_or("Run").to_string();
                     if run["conclusion"] == "success" {
-                        self.fire("run_success", "Run succeeded", &format!("{name} in {repo} succeeded."));
+                        self.fire("run_success", repo, "Run succeeded", &format!("{name} in {repo} succeeded."));
                         if !artifacts.is_empty() {
-                            self.fire("build_success", "Build ready", &format!("{name} in {repo} produced {} build(s).", artifacts.len()));
+                            self.fire("build_success", repo, "Build ready", &format!("{name} in {repo} produced {} build(s).", artifacts.len()));
                         }
                         self.db.count(repo, "run_success");
                     } else {
-                        self.fire("workflow_error", "Run failed", &format!("{name} in {repo} ended as {}.", run["conclusion"].as_str().unwrap_or("unknown")));
+                        self.fire("workflow_error", repo, "Run failed", &format!("{name} in {repo} ended as {}.", run["conclusion"].as_str().unwrap_or("unknown")));
                         self.db.count(repo, "run_failed");
                     }
                     return Ok(json!({ "id": id, "name": name, "conclusion": run["conclusion"], "url": run["html_url"], "artifacts": artifacts }));
@@ -984,7 +984,7 @@ impl Core {
                     let files: Vec<String> = items(&result, "files").iter().filter_map(|file| file.as_str().map(String::from)).collect();
                     let _ = self.git("gitAbort", &json!({ "repo": repo })).await;
                     let message = format!("Conflicts in {}. AEMU undid the attempt and left the repository as it was.", files.join(", "));
-                    self.fire("repo_error", "Repository conflict", &format!("{repo}: {message}"));
+                    self.fire("repo_error", &repo, "Repository conflict", &format!("{repo}: {message}"));
                     self.tray_note("AEMU: repository conflict", &format!("{repo}: {message}"));
                     return Err(message);
                 }
@@ -1127,6 +1127,9 @@ impl Core {
                 if dest["triggers"]["tasks"] != true {
                     return Err("That notification is not ticked for use in tasks".into());
                 }
+                if !crate::notify::repo_wanted(&dest, text(task, "repo")) {
+                    return Ok("Not sent: that notification is set for other repositories.".into());
+                }
                 self.notify_to(text(event, "dest"), &format!("AEMU: {}", text(task, "name")), message).await?;
                 Ok("Notification sent.".into())
             }
@@ -1255,7 +1258,7 @@ pub async fn run_task(core: Arc<Core>, task: Value, reason: String) {
         let _ = core.db.put("task", &id, &stored);
     }
     if !good {
-        core.fire("fault", "Scheduled Task failed", &format!("{name} ({repo}): {summary}"));
+        core.fire("fault", &repo, "Scheduled Task failed", &format!("{name} ({repo}): {summary}"));
         core.tray_note("AEMU: Scheduled Task failed", &format!("{name}: {summary}"));
     }
     {
@@ -2104,7 +2107,7 @@ fn catch_up(core: &Arc<Core>) {
                 let _ = core.db.put("task", &id, &task);
                 core.db.add_history(stamp(), &id, text(&task, "repo"), false, &json!({ "kind": "missed", "name": name, "text": note, "steps": [] }));
                 if other == "notify" {
-                    core.fire("fault", "Scheduled Task missed", &format!("{name}: {note}"));
+                    core.fire("fault", text(&task, "repo"), "Scheduled Task missed", &format!("{name}: {note}"));
                     core.tray_note("AEMU: Scheduled Task missed", &format!("{name}: {note}"));
                 }
             }

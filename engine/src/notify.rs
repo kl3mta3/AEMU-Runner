@@ -111,12 +111,19 @@ fn tone(trigger: &str) -> (&'static str, &'static str, &'static str, &'static st
     }
 }
 
+fn repo_shaped(given: &str) -> Option<String> {
+    let (owner, name) = given.split_once('/')?;
+    let fine = |part: &str, extra: &[char]| !part.is_empty() && part.len() <= 100 && part.chars().all(|c| c.is_ascii_alphanumeric() || extra.contains(&c));
+    (fine(owner, &['-']) && fine(name, &['-', '_', '.']) && !name.ends_with('.')).then(|| format!("{owner}/{name}"))
+}
+
+pub fn repo_wanted(dest: &Value, repo: &str) -> bool {
+    let Some(list) = dest["repos"].as_array() else { return true };
+    repo.is_empty() || list.iter().any(|one| one.as_str().is_some_and(|name| name.eq_ignore_ascii_case(repo)))
+}
+
 fn repo_in(body: &str) -> Option<String> {
-    let shaped = |given: &str| -> Option<String> {
-        let (owner, name) = given.split_once('/')?;
-        let fine = |part: &str, extra: &[char]| !part.is_empty() && part.len() <= 100 && part.chars().all(|c| c.is_ascii_alphanumeric() || extra.contains(&c));
-        (fine(owner, &['-']) && fine(name, &['-', '_', '.']) && !name.ends_with('.')).then(|| format!("{owner}/{name}"))
-    };
+    let shaped = repo_shaped;
     let words: Vec<&str> = body.split_whitespace().collect();
     for (at, word) in words.iter().enumerate() {
         let after_in = at > 0 && words[at - 1] == "in";
@@ -365,22 +372,25 @@ pub async fn send(http: &reqwest::Client, dest: &Value, secret: Option<String>, 
             }
             post(http, http.post("https://api.pushover.net/1/messages.json").form(&[("token", token.as_str()), ("user", user), ("title", title), ("message", body)])).await
         }
-        "webhook" => {
-            let address = web(&need("address")?)?;
-            let payload = json!({ "app": "AEMU", "title": title, "text": body, "time": chrono::Utc::now().to_rfc3339() });
-            let mut request = match text(dest, "method") {
-                "PUT" => http.put(address).json(&payload),
-                "GET" => http.get(address).query(&[("title", title), ("text", body)]),
-                _ => http.post(address).json(&payload),
-            };
-            if let Some(value) = extra.filter(|value| !value.trim().is_empty()) {
-                request = request.header("Authorization", value.trim());
-            }
-            post(http, request).await
-        }
+        "webhook" => post(http, webhook(http, dest, &need("address")?, extra, title, body)?).await,
         "desktop" | "device" => Ok(()),
         _ => Err("That kind of notification is not known".into()),
     }
+}
+
+fn webhook(http: &reqwest::Client, dest: &Value, address: &str, extra: Option<String>, title: &str, body: &str) -> Result<reqwest::RequestBuilder, String> {
+    let address = web(address)?;
+    let payload = json!({ "app": "AEMU", "title": title, "text": body, "time": chrono::Utc::now().to_rfc3339() });
+    let mut request = match text(dest, "method") {
+        "PUT" => http.put(address).json(&payload),
+        "GET" => http.get(address).query(&[("title", title), ("text", body)]),
+        _ => http.post(address).json(&payload),
+    };
+    if let Some(value) = extra.map(|value| value.trim().to_string()).filter(|value| !value.is_empty()) {
+        let header = if value.contains(char::is_whitespace) { value } else { format!("Bearer {value}") };
+        request = request.header("Authorization", header);
+    }
+    Ok(request)
 }
 
 fn public(dest: &Value, core: &Core) -> Value {
@@ -428,6 +438,18 @@ impl Core {
             if !value.is_empty() {
                 kept.insert(field.into(), json!(value));
             }
+        }
+        if let Some(list) = given["repos"].as_array() {
+            let mut repos: Vec<String> = Vec::new();
+            for one in list.iter().filter_map(|one| one.as_str()).filter_map(|one| repo_shaped(one.trim())) {
+                if repos.len() < 500 && !repos.iter().any(|had| had.eq_ignore_ascii_case(&one)) {
+                    repos.push(one);
+                }
+            }
+            if repos.is_empty() {
+                return Err(fail("Choose at least one repository, or switch back to All repositories"));
+            }
+            kept.insert("repos".into(), json!(repos));
         }
         let dest = Value::Object(kept);
         self.db.put("notify", &id, &dest)?;
@@ -542,16 +564,25 @@ impl Core {
 
     pub(crate) async fn notify_test(&self, body: &Value) -> Res {
         let id = text(body, "id");
+        if let Some(dest) = self.db.get("notify", id).filter(|dest| text(dest, "type") == "webhook") {
+            let address = self.store.load(&format!("notify.{id}")).filter(|value| !value.trim().is_empty()).ok_or_else(|| fail("Enter the address first"))?;
+            let request = webhook(&self.http, &dest, &address, self.store.load(&format!("notify.{id}.extra")), "AEMU test", "This is a test notification from AEMU.").map_err(fail)?;
+            let response = request.timeout(std::time::Duration::from_secs(20)).send().await.map_err(|error| fail(format!("The address could not be reached: {}", error.without_url())))?;
+            let status = response.status();
+            let answer: String = response.text().await.unwrap_or_default().trim().chars().take(600).collect();
+            let said = format!("The server answered {}{}", status.as_u16(), if answer.is_empty() { " with no text.".to_string() } else { format!(": {answer}") });
+            return if status.is_success() { Ok(json!({ "sent": true, "answer": said })) } else { Err(fail(said)) };
+        }
         match self.notify_as(id, "test", "AEMU test", "This is a test notification from AEMU. If you can read this, notifications to this address are working.").await {
             Ok(()) => Ok(json!({ "sent": true })),
             Err(error) => Err(fail(error)),
         }
     }
 
-    pub(crate) fn fire(&self, trigger: &str, title: &str, body: &str) {
+    pub(crate) fn fire(&self, trigger: &str, repo: &str, title: &str, body: &str) {
         let Some(me) = self.arc() else { return };
         for dest in self.db.list("notify") {
-            if dest["enabled"] != true || dest["triggers"][trigger] != true {
+            if dest["enabled"] != true || dest["triggers"][trigger] != true || !repo_wanted(&dest, repo) {
                 continue;
             }
             let (me, id, kind, title, body) = (me.clone(), text(&dest, "id").to_string(), trigger.to_string(), title.to_string(), body.to_string());

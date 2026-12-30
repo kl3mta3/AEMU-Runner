@@ -1174,7 +1174,7 @@ impl Core {
                 let name = user["login"].as_str().unwrap_or("someone").to_string();
                 self.session.lock().unwrap().user = Some(user);
                 self.keep_login();
-                self.fire("log_on", "AEMU signed in", &format!("AEMU signed in to GitHub as {name}."));
+                self.fire("log_on", "", "AEMU signed in", &format!("AEMU signed in to GitHub as {name}."));
                 Ok(())
             }
             Err(error) => {
@@ -1320,6 +1320,8 @@ impl Core {
             "install" => self.install(&body).await,
             "start" => self.start(&body).await,
             "runs" => self.runs(&body).await,
+            "runsAll" => self.runs_all(&body).await,
+            "workflowsAll" => self.workflows_all(&body).await,
             "cancel" => self.cancel(&body).await,
             "rerun" => self.rerun(&body).await,
             "run" => self.run(&body).await,
@@ -1933,9 +1935,9 @@ impl Core {
         };
         if let Some(what) = said {
             match &result {
-                Ok(found) if found["result"] == "conflicts" => self.fire("repo_error", "Repository conflict", &format!("{what} in {repo} hit conflicts.")),
-                Ok(_) => self.fire("repo_success", "Repository updated", &format!("{what} in {repo} worked.")),
-                Err(error) => self.fire("repo_error", "Repository error", &format!("{what} in {repo} failed: {}", error.message)),
+                Ok(found) if found["result"] == "conflicts" => self.fire("repo_error", &repo, "Repository conflict", &format!("{what} in {repo} hit conflicts.")),
+                Ok(_) => self.fire("repo_success", &repo, "Repository updated", &format!("{what} in {repo} worked.")),
+                Err(error) => self.fire("repo_error", &repo, "Repository error", &format!("{what} in {repo} failed: {}", error.message)),
             }
         }
         result
@@ -2271,6 +2273,100 @@ impl Core {
         let part = if body["failed"] == true { "rerun-failed-jobs" } else { "rerun" };
         self.gh(Method::POST, &format!("/repos/{repo}/actions/runs/{id}/{part}"), None).await?;
         Ok(json!({}))
+    }
+
+    fn repo_list(body: &Value) -> Result<Vec<String>, Fail> {
+        let mut repos: Vec<String> = Vec::new();
+        for one in items(body, "repos") {
+            let repo = need_repo(&json!({ "repo": one }))?.to_string();
+            if repos.len() < 300 && !repos.contains(&repo) {
+                repos.push(repo);
+            }
+        }
+        Ok(repos)
+    }
+
+    async fn runs_all(&self, body: &Value) -> Res {
+        use futures_util::StreamExt;
+        let repos = Self::repo_list(body)?;
+        let found: Vec<(String, Result<Value, Fail>)> = futures_util::stream::iter(repos.into_iter().map(|repo| async move {
+            let data = match self.gh(Method::GET, &format!("/repos/{repo}/actions/runs?per_page=10"), None).await {
+                Ok(data) => data,
+                Err(error) => return (repo, Err(error)),
+            };
+            let runs = items(&data, "workflow_runs");
+            if runs.is_empty() {
+                return (repo, Ok(json!([])));
+            }
+            let builds: Vec<Value> = self
+                .gh(Method::GET, &format!("/repos/{repo}/actions/artifacts?per_page=100"), None)
+                .await
+                .map(|found| items(&found, "artifacts"))
+                .unwrap_or_default()
+                .into_iter()
+                .filter(|build| !build["name"].as_str().unwrap_or("").starts_with("aemu-answer-"))
+                .collect();
+            let slim: Vec<Value> = runs
+                .iter()
+                .map(|run| {
+                    let mut slim = slim_run(run);
+                    slim["repo"] = json!(repo);
+                    slim["artifacts"] = Value::Array(
+                        builds
+                            .iter()
+                            .filter(|build| build["workflow_run"]["id"] == run["id"])
+                            .map(|build| {
+                                let mut kept = slim_artifact(build);
+                                kept["repo"] = json!(repo);
+                                kept
+                            })
+                            .collect(),
+                    );
+                    slim
+                })
+                .collect();
+            (repo, Ok(Value::Array(slim)))
+        }))
+        .buffer_unordered(6)
+        .collect()
+        .await;
+        let mut runs = serde_json::Map::new();
+        let mut failed = serde_json::Map::new();
+        for (repo, result) in found {
+            match result {
+                Ok(list) => {
+                    runs.insert(repo, list);
+                }
+                Err(error) => {
+                    failed.insert(repo, json!(error.message));
+                }
+            }
+        }
+        Ok(json!({ "runs": runs, "failed": failed }))
+    }
+
+    async fn workflows_all(&self, body: &Value) -> Res {
+        use futures_util::StreamExt;
+        let repos = Self::repo_list(body)?;
+        let found: Vec<(String, Vec<Value>)> = futures_util::stream::iter(repos.into_iter().map(|repo| async move {
+            let list: Vec<Value> = self
+                .gh(Method::GET, &format!("/repos/{repo}/actions/workflows?per_page=100"), None)
+                .await
+                .map(|data| items(&data, "workflows"))
+                .unwrap_or_default()
+                .iter()
+                .filter(|workflow| workflow["state"] == "active")
+                .filter_map(|workflow| {
+                    let file = workflow["path"].as_str()?.strip_prefix(".github/workflows/")?.to_string();
+                    workflow_file(&file).then(|| json!({ "id": workflow["id"], "name": workflow["name"], "file": file }))
+                })
+                .collect();
+            (repo, list)
+        }))
+        .buffer_unordered(6)
+        .collect()
+        .await;
+        Ok(Value::Object(found.into_iter().map(|(repo, list)| (repo, Value::Array(list))).collect()))
     }
 
     async fn runs(&self, body: &Value) -> Res {
