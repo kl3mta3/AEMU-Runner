@@ -162,6 +162,8 @@ async fn about_for(runner: &Runner, device: &str, owner: bool) -> Value {
     let mut found = about(runner);
     let state = runner.core.call("state", json!({})).await.unwrap_or(Value::Null);
     found["signedIn"] = state["signedIn"].clone();
+    found["signedOut"] = state["signedOut"].clone();
+    found["retrying"] = state["retrying"].clone();
     found["user"] = state["user"].clone();
     found["login"] = state["login"].clone();
     found["device"] = json!(device);
@@ -1051,7 +1053,7 @@ async fn main() {
         },
         if stun_port == 0 { "none".to_string() } else { format!("UDP {stun_port}") }
     );
-    println!("Signed in to GitHub: {}.", if core.signed_in() { "yes" } else { "not yet (sign it in from AEMU after pairing)" });
+    println!("Signed in to GitHub: {}.", if core.signed_in() { "yes" } else if core.keeps_login() { "not yet, GitHub could not be reached. The sign-in is kept and tried again" } else { "not yet (sign it in from AEMU after pairing)" });
     println!("Paired devices: {}.", core.db.list("device").len());
     if limits {
         println!("Pairing limits: {per_minute} tries a minute for each address, blocked after {max_misses} wrong tries.");

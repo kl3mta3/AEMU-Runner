@@ -151,12 +151,16 @@ fn vault_save(name: &str, value: Option<&str>) {
     }
     let file = home().join(".aemu").join("vault.json");
     let _ = std::fs::create_dir_all(home().join(".aemu"));
-    let _ = std::fs::write(&file, serde_json::to_string(&all).unwrap_or_default());
+    let fresh = file.with_extension("json.new");
+    if std::fs::write(&fresh, serde_json::to_string(&all).unwrap_or_default()).is_err() {
+        return;
+    }
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        let _ = std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o600));
+        let _ = std::fs::set_permissions(&fresh, std::fs::Permissions::from_mode(0o600));
     }
+    let _ = std::fs::rename(&fresh, &file);
 }
 
 impl Store {
@@ -286,6 +290,8 @@ pub struct Core {
     pub(crate) store: Store,
     session: Mutex<Session>,
     renewing: tokio::sync::Mutex<()>,
+    resuming: tokio::sync::Mutex<u64>,
+    doubt: std::sync::atomic::AtomicBool,
     base: OnceLock<String>,
     pub(crate) db: crate::db::Db,
     pub(crate) me: OnceLock<std::sync::Weak<Core>>,
@@ -340,6 +346,24 @@ pub(crate) fn need_id(body: &Value) -> Res<u64> {
         .and_then(|value| value.as_u64().or_else(|| value.as_str().and_then(|text| text.parse().ok())))
         .filter(|id| *id > 0)
         .ok_or_else(|| fail("Bad id"))
+}
+
+fn api_base() -> String {
+    if cfg!(debug_assertions) {
+        if let Ok(given) = std::env::var("AEMU_TEST_API") {
+            return given;
+        }
+    }
+    API.to_string()
+}
+
+fn token_url() -> String {
+    if cfg!(debug_assertions) {
+        if let Ok(given) = std::env::var("AEMU_TEST_API") {
+            return format!("{given}/token");
+        }
+    }
+    TOKEN_URL.to_string()
 }
 
 fn http_client() -> reqwest::Client {
@@ -1381,6 +1405,8 @@ impl Core {
             store,
             session: Mutex::new(Session { config, secret, ..Session::default() }),
             renewing: tokio::sync::Mutex::new(()),
+            resuming: tokio::sync::Mutex::new(0),
+            doubt: std::sync::atomic::AtomicBool::new(false),
             base: OnceLock::new(),
         }
     }
@@ -1404,6 +1430,10 @@ impl Core {
 
     pub fn set_notice(&self, notice: Notice) {
         let _ = self.notice.set(notice);
+    }
+
+    pub fn keeps_login(&self) -> bool {
+        self.store.load("login").is_some()
     }
 
     pub(crate) fn signed_in(&self) -> bool {
@@ -1455,6 +1485,46 @@ impl Core {
         self.store.save("login", None);
     }
 
+    fn ended(&self, why: &str) {
+        self.sign_out();
+        let _ = self.db.set_setting("signedOut", &json!({ "at": now(), "why": why }));
+        if self.is_runner() {
+            println!("The GitHub sign-in ended: {why}");
+        }
+        self.fire("fault", "", "GitHub sign-in ended", &format!("{} is no longer signed in to GitHub: {why} Sign it in again.", if self.is_runner() { "An AEMU runner" } else { "AEMU" }));
+    }
+
+    async fn let_go(&self, token: &str) {
+        if !token.starts_with("gho_") {
+            return;
+        }
+        let _ = self
+            .http
+            .delete(format!("{}/applications/{OAUTH_CLIENT}/token", api_base()))
+            .basic_auth(OAUTH_CLIENT, Some(OAUTH_SECRET))
+            .header("Accept", "application/vnd.github+json")
+            .timeout(std::time::Duration::from_secs(10))
+            .json(&json!({ "access_token": token }))
+            .send()
+            .await;
+    }
+
+    pub(crate) fn in_doubt(&self) -> bool {
+        self.doubt.swap(false, std::sync::atomic::Ordering::Relaxed)
+    }
+
+    pub(crate) async fn check_in(&self) {
+        self.resume().await;
+        if self.token().is_err() {
+            return;
+        }
+        if let Err(error) = self.gh(Method::GET, "/user", None).await {
+            if error.status == 401 && self.token().is_ok() {
+                self.ended(&format!("GitHub answered \"{}\".", error.message));
+            }
+        }
+    }
+
     fn keep_login(&self) {
         let saved = {
             let session = self.session.lock().unwrap();
@@ -1464,10 +1534,11 @@ impl Core {
         self.store.save("login", Some(&saved));
     }
 
-    async fn resume(&self) {
+    pub(crate) async fn resume(&self) {
+        let mut wait = self.resuming.lock().await;
         {
             let mut session = self.session.lock().unwrap();
-            if session.resumed || session.token.is_some() {
+            if session.resumed || session.token.is_some() || now() < *wait {
                 return;
             }
             session.resumed = true;
@@ -1480,8 +1551,14 @@ impl Core {
             .await;
         match result {
             Ok(()) => self.keep_login(),
-            Err(error) if error.status == 401 => self.sign_out(),
-            Err(_) => self.session.lock().unwrap().resumed = false,
+            Err(error) if error.status == 401 => self.ended(&format!("GitHub answered \"{}\".", error.message)),
+            Err(error) => {
+                self.session.lock().unwrap().resumed = false;
+                *wait = now() + 5000;
+                if self.is_runner() {
+                    println!("GitHub could not be reached to sign in ({}). The sign-in is kept and tried again.", error.message);
+                }
+            }
         }
     }
 
@@ -1507,7 +1584,12 @@ impl Core {
             Ok(user) => {
                 let name = user["login"].as_str().unwrap_or("someone").to_string();
                 self.session.lock().unwrap().user = Some(user);
+                let before = self.store.load("login").and_then(|text| serde_json::from_str::<Value>(&text).ok()).and_then(|saved| saved["token"].as_str().map(String::from));
                 self.keep_login();
+                let _ = self.db.set_setting("signedOut", &Value::Null);
+                if let Some(old) = before.filter(|old| Some(old.as_str()) != self.token().ok().as_deref()) {
+                    self.let_go(&old).await;
+                }
                 self.fire("log_on", "", "AEMU signed in", &format!("AEMU signed in to GitHub as {name}."));
                 Ok(())
             }
@@ -1517,6 +1599,7 @@ impl Core {
                 session.refresh = None;
                 session.expires = 0;
                 session.user = None;
+                session.resumed = false;
                 Err(error)
             }
         }
@@ -1525,7 +1608,7 @@ impl Core {
     async fn grant(&self, body: Value) -> Res<()> {
         let answer: Value = self
             .http
-            .post(TOKEN_URL)
+            .post(token_url())
             .header("Accept", "application/json")
             .json(&body)
             .send()
@@ -1572,7 +1655,7 @@ impl Core {
         };
         let answer: Value = self
             .http
-            .post(TOKEN_URL)
+            .post(token_url())
             .header("Accept", "application/json")
             .json(&body)
             .send()
@@ -1581,8 +1664,12 @@ impl Core {
             .await
             .unwrap_or(Value::Null);
         let Some(token) = answer["access_token"].as_str() else {
-            self.sign_out();
-            return Err(Fail { status: 401, message: "Your sign-in expired. Sign in again.".into() });
+            let why = answer["error"].as_str().unwrap_or("");
+            if ["bad_refresh_token", "invalid_grant"].contains(&why) {
+                self.ended("it was not used for too long, so GitHub expired it.");
+                return Err(Fail { status: 401, message: "Your sign-in expired. Sign in again.".into() });
+            }
+            return Err(Fail { status: 502, message: format!("GitHub did not renew the sign-in just now{}. It is kept and tried again.", if why.is_empty() { String::new() } else { format!(" ({why})") }) });
         };
         {
             let mut session = self.session.lock().unwrap();
@@ -1604,7 +1691,7 @@ impl Core {
         let token = self.token()?;
         let mut request = self
             .http
-            .request(method, format!("{API}{path}"))
+            .request(method, format!("{}{path}", api_base()))
             .header("Accept", "application/vnd.github+json")
             .header("X-GitHub-Api-Version", "2022-11-28")
             .bearer_auth(token);
@@ -1619,6 +1706,9 @@ impl Core {
         let raw = response.text().await?;
         let data: Value = serde_json::from_str(&raw).unwrap_or(Value::String(raw));
         if !status.is_success() {
+            if status.as_u16() == 401 && path != "/user" {
+                self.doubt.store(true, std::sync::atomic::Ordering::Relaxed);
+            }
             let message = data["message"].as_str().map(String::from).unwrap_or_else(|| format!("GitHub answered {}", status.as_u16()));
             return Err(Fail { status: status.as_u16(), message });
         }
@@ -1626,6 +1716,9 @@ impl Core {
     }
 
     pub async fn call(&self, name: &str, body: Value) -> Res {
+        if !name.starts_with("login") && !["state", "logout", "devicePoll", "setupStart", "resetApp", "open", "reveal"].contains(&name) && self.token().is_err() {
+            self.resume().await;
+        }
         let result = match name {
             "state" => {
                 self.resume().await;
@@ -1642,7 +1735,12 @@ impl Core {
             "loginDevice" => self.login_device(&body).await,
             "devicePoll" => self.device_poll().await,
             "logout" => {
+                let old = self.token().ok();
                 self.sign_out();
+                let _ = self.db.set_setting("signedOut", &Value::Null);
+                if let Some(old) = old {
+                    self.let_go(&old).await;
+                }
                 self.session.lock().unwrap().pending = None;
                 Ok(json!({}))
             }
@@ -1675,11 +1773,8 @@ impl Core {
             _ => Err(Fail { status: 404, message: "Not found".into() }),
         };
         if let Err(error) = &result {
-            if error.status == 401 {
-                let still_valid = name != "logout" && self.token().is_ok() && self.gh(Method::GET, "/user", None).await.is_ok();
-                if !still_valid {
-                    self.sign_out();
-                }
+            if error.status == 401 && name != "logout" {
+                self.check_in().await;
             }
         }
         result
@@ -1689,6 +1784,8 @@ impl Core {
         let session = self.session.lock().unwrap();
         Ok(json!({
             "signedIn": session.token.is_some() && session.user.is_some(),
+            "signedOut": self.db.setting("signedOut").unwrap_or(Value::Null),
+            "retrying": session.token.is_none() && !session.resumed,
             "user": session.user.as_ref().map(|user| json!({ "login": user["login"], "name": user["name"], "avatar": user["avatar_url"] })),
             "appReady": session.config.app.is_some() && session.secret.is_some(),
             "appName": session.config.app.as_ref().map(|app| app.name.clone()).unwrap_or_default(),
@@ -1986,7 +2083,7 @@ impl Core {
         };
         let answer: Value = self
             .http
-            .post(TOKEN_URL)
+            .post(token_url())
             .header("Accept", "application/json")
             .json(&json!({ "client_id": client, "device_code": code, "grant_type": "urn:ietf:params:oauth:grant-type:device_code" }))
             .send()

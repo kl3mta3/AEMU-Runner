@@ -2132,6 +2132,16 @@ pub async fn engine(core: Arc<Core>) {
         if ticks % 3600 == 0 {
             clean_downloads(&core);
         }
+        if (ticks % 15 == 5 && !core.signed_in()) || ticks % 21600 == 600 || core.in_doubt() {
+            let me = core.clone();
+            tokio::spawn(async move {
+                if me.signed_in() {
+                    me.check_in().await;
+                } else {
+                    me.resume().await;
+                }
+            });
+        }
         if ticks % 120 == 30 && !core.is_runner() && !core.db.list("rrevoke").is_empty() {
             let me = core.clone();
             tokio::spawn(async move {
