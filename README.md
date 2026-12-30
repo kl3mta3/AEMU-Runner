@@ -53,7 +53,7 @@ This listens on port 4790 of the machine. Put it behind HTTPS before pairing ove
 1. In AEMU click **Settings**, then **Runners**, then **+**.
 2. Enter a name and the runner's address, such as `https://runner.example.com` or `http://192.168.1.20:4790`.
 3. Leave **Pair with** on **The runner's secret**. Click **Generate** for a new runner, or paste the secret you already made, and click **Pair**.
-4. Click **Sign the runner in to GitHub**. AEMU shows a code; enter it on GitHub. The runner gets its own sign-in. Your computer's sign-in is never copied to it. The sign-in is kept through restarts, redeploys and times when GitHub cannot be reached; the runner keeps trying and carries on by itself. It only ends if GitHub cancels it, and the runner's card and Monitor then say when and why. GitHub keeps at most ten AEMU sign-ins for each person and cancels the one used longest ago when there are more, so signing out where you no longer use AEMU frees one.
+4. Click **Sign the runner in to GitHub**. AEMU shows a code; enter it on GitHub. The runner gets its own sign-in. Your computer's sign-in is never copied to it. The sign-in is kept through restarts, redeploys and times when GitHub cannot be reached; the runner keeps trying and carries on by itself. It only ends if GitHub cancels it, and the runner's card and Monitor then say when and why. GitHub keeps at most ten AEMU sign-ins for each person and cancels the one used longest ago when there are more. Signing out of AEMU on a computer frees that computer's; signing out a runner or the phone app does not, but you can clear old ones on GitHub under Settings, Applications, Authorized OAuth Apps, which signs AEMU out everywhere.
 
 ## Who can get in
 

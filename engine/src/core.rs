@@ -1495,7 +1495,7 @@ impl Core {
     }
 
     async fn let_go(&self, token: &str) {
-        if !token.starts_with("gho_") {
+        if !token.starts_with("gho_") || OAUTH_SECRET.is_empty() {
             return;
         }
         let _ = self
@@ -1785,7 +1785,7 @@ impl Core {
         Ok(json!({
             "signedIn": session.token.is_some() && session.user.is_some(),
             "signedOut": self.db.setting("signedOut").unwrap_or(Value::Null),
-            "retrying": session.token.is_none() && !session.resumed,
+            "retrying": session.token.is_none() && !session.resumed && self.keeps_login(),
             "user": session.user.as_ref().map(|user| json!({ "login": user["login"], "name": user["name"], "avatar": user["avatar_url"] })),
             "appReady": session.config.app.is_some() && session.secret.is_some(),
             "appName": session.config.app.as_ref().map(|app| app.name.clone()).unwrap_or_default(),
