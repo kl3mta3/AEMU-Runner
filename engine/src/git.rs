@@ -80,6 +80,37 @@ pub fn parse_remote(url: &str) -> Option<String> {
     }
 }
 
+pub fn parse_address(given: &str) -> Result<String, String> {
+    let bad = || "That is not a repository address. Paste one such as https://github.com/owner/name".to_string();
+    let elsewhere = || "AEMU works with repositories on GitHub. That address is somewhere else.".to_string();
+    let given = given.trim();
+    let given = given.strip_prefix("git clone ").unwrap_or(given).trim();
+    let given = given.split(['?', '#']).next().unwrap_or("");
+    let lower = given.to_ascii_lowercase();
+    let starts = ["https://github.com/", "http://github.com/", "https://www.github.com/", "http://www.github.com/", "github.com/", "www.github.com/", "git@github.com:", "ssh://git@github.com/", "git://github.com/"];
+    let rest = match starts.iter().find(|start| lower.starts_with(*start)) {
+        Some(start) => &given[start.len()..],
+        None if lower.contains("://") || lower.contains('@') => return Err(elsewhere()),
+        None => given,
+    };
+    let mut parts = rest.split('/').filter(|part| !part.is_empty());
+    let (Some(owner), Some(name)) = (parts.next(), parts.next()) else { return Err(bad()) };
+    let short = rest.len() == given.len();
+    if short && owner.contains('.') {
+        return Err(elsewhere());
+    }
+    if short && parts.next().is_some() {
+        return Err(bad());
+    }
+    let name = name.strip_suffix(".git").unwrap_or(name);
+    let fine = |part: &str| !part.is_empty() && !part.chars().all(|c| c == '.') && part.chars().all(|c| c.is_ascii_alphanumeric() || "-_.".contains(c));
+    if !fine(owner) || !fine(name) {
+        return Err(bad());
+    }
+    let wiki = !short && parts.next().is_some_and(|part| part.eq_ignore_ascii_case("wiki")) && !name.to_ascii_lowercase().ends_with(".wiki");
+    Ok(format!("{owner}/{name}{}", if wiki { ".wiki" } else { "" }))
+}
+
 fn origin_url(repo: &Repository) -> String {
     repo.find_remote("origin").ok().and_then(|remote| remote.url().map(String::from)).unwrap_or_default()
 }
@@ -1086,5 +1117,27 @@ pub fn run(op: &str, ctx: &Ctx, body: &Value) -> Res {
         "gitAmend" => amend(ctx, body),
         "gitSquash" => squash(ctx),
         _ => Err(Fail { status: 404, message: "Not found".into() }),
+    }
+}
+
+#[cfg(test)]
+mod address_tests {
+    use super::parse_address;
+
+    #[test]
+    fn reads_repository_addresses() {
+        for given in [
+            "https://github.com/octo/Hello-World", "https://github.com/octo/Hello-World.git", "https://github.com/octo/Hello-World/", "HTTPS://GitHub.com/octo/Hello-World",
+            "https://github.com/octo/Hello-World/tree/main/src", "https://github.com/octo/Hello-World?tab=readme#top", "git@github.com:octo/Hello-World.git",
+            "ssh://git@github.com/octo/Hello-World.git", "github.com/octo/Hello-World", "  octo/Hello-World ", "git clone https://github.com/octo/Hello-World.git",
+        ] {
+            assert_eq!(parse_address(given).as_deref(), Ok("octo/Hello-World"), "{given}");
+        }
+        for given in ["https://github.com/octo/Hello-World.wiki.git", "https://github.com/octo/Hello-World/wiki", "https://github.com/octo/Hello-World/wiki/Some-Page", "octo/Hello-World.wiki"] {
+            assert_eq!(parse_address(given).as_deref(), Ok("octo/Hello-World.wiki"), "{given}");
+        }
+        for given in ["", "hello", "https://github.com/octo", "https://gitlab.com/a/b", "gitlab.com/a/b", "git@gitlab.com:a/b.git", "a/b/c", "https://github.com/a/..", "https://github.com.evil.com/a/b", "a b/c"] {
+            assert!(parse_address(given).is_err(), "{given}");
+        }
     }
 }

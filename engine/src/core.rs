@@ -332,6 +332,17 @@ pub(crate) fn text<'a>(body: &'a Value, key: &str) -> &'a str {
     body.get(key).and_then(Value::as_str).unwrap_or("").trim()
 }
 
+fn wiki_of(repo: &str) -> Option<&str> {
+    repo.len().checked_sub(5).filter(|at| repo.is_char_boundary(*at) && repo[*at..].eq_ignore_ascii_case(".wiki")).map(|at| &repo[..at])
+}
+
+fn no_wiki(repo: &str) -> Res<()> {
+    match wiki_of(repo) {
+        Some(base) => Err(fail(format!("A wiki has no actions, secrets or variables. Pick {base} for that."))),
+        None => Ok(()),
+    }
+}
+
 pub(crate) fn need_repo(body: &Value) -> Res<String> {
     let repo = text(body, "repo");
     let mut parts = repo.split('/');
@@ -2165,6 +2176,15 @@ impl Core {
                 }
             }
         }
+        let outside: Vec<String> = {
+            let listed: std::collections::HashSet<String> = all.iter().map(|repo| text(repo, "full_name").to_lowercase()).collect();
+            self.session.lock().unwrap().config.clones.keys().filter(|repo| !listed.contains(*repo)).cloned().collect()
+        };
+        for found in futures_util::future::join_all(outside.iter().take(40).map(|repo| self.gh_path_repo(repo))).await {
+            if let Ok(found) = found {
+                all.push(found);
+            }
+        }
         if app_mode {
             if slug.is_none() {
                 slug = self.session.lock().unwrap().config.app.as_ref().map(|app| app.slug.clone());
@@ -2183,6 +2203,29 @@ impl Core {
             "pickUrl": slug.as_ref().map(|slug| format!("https://github.com/apps/{slug}/installations/select_target")),
             "appMode": app_mode
         }))
+    }
+
+    async fn gh_path_repo(&self, repo: &str) -> Res {
+        let Some(base) = wiki_of(repo) else { return self.gh(Method::GET, &format!("/repos/{repo}"), None).await };
+        let mut found = self.gh(Method::GET, &format!("/repos/{base}"), None).await?;
+        if found["has_wiki"] == false {
+            return Err(fail(format!("The wiki of {base} is turned off on GitHub.")));
+        }
+        for key in ["name", "full_name"] {
+            found[key] = json!(format!("{}.wiki", text(&found, key)));
+        }
+        Ok(found)
+    }
+
+    async fn git_find(&self, body: &Value) -> Res {
+        let repo = crate::git::parse_address(text(body, "url")).map_err(fail)?;
+        let found = self.gh_path_repo(&repo).await.map_err(|error| match error.status {
+            404 => fail(format!("GitHub did not find {repo}. Check the address. If the repository is private, this sign-in may not be allowed to see it.")),
+            _ => error,
+        })?;
+        let full = text(&found, "full_name").to_string();
+        let path = self.clone_path(&full).map(|path| path.to_string_lossy().to_string());
+        Ok(json!({ "repo": slim_repo(&found), "path": path }))
     }
 
     async fn create_repo(&self, body: &Value) -> Res {
@@ -2206,6 +2249,7 @@ impl Core {
 
     async fn vault(&self, name: &str, body: &Value) -> Res {
         let repo = need_repo(body)?;
+        no_wiki(&repo)?;
         let place = text(body, "env").trim().to_string();
         if place.len() > 255 || place.contains(['/', '\\']) {
             return Err(fail("That is not an environment name GitHub accepts"));
@@ -2360,6 +2404,7 @@ impl Core {
         self.fresh().await?;
         match name {
             "gitLocate" => return self.git_locate(body).await,
+            "gitFind" => return self.git_find(body).await,
             "gitClone" => return self.git_clone(body).await,
             "gitLocal" => return self.git_local(body).await,
             _ => {}
@@ -2424,8 +2469,14 @@ impl Core {
         if self.clone_path(&repo).is_some() {
             return Err(fail("This repository is already on this PC"));
         }
-        let Some(parent) = crate::dialogs::pick_folder("Choose where to put the repository folder").await else {
-            return Ok(json!({ "picked": false }));
+        let given = text(body, "into");
+        let parent = if self.dev && !given.is_empty() {
+            PathBuf::from(given)
+        } else {
+            match crate::dialogs::pick_folder("Choose where to put the repository folder").await {
+                Some(folder) => folder,
+                None => return Ok(json!({ "picked": false })),
+            }
         };
         let folder = repo.rsplit('/').next().unwrap_or("repository").to_string();
         let dest = parent.join(&folder);
@@ -2531,6 +2582,19 @@ impl Core {
 
     pub(crate) async fn repo(&self, body: &Value) -> Res {
         let repo = need_repo(body)?;
+        if let Some(base) = wiki_of(&repo) {
+            let info = self.gh_path_repo(&repo).await?;
+            return Ok(json!({
+                "defaultBranch": "master",
+                "private": info["private"],
+                "canPush": info["permissions"]["push"].as_bool().unwrap_or(false),
+                "url": format!("https://github.com/{base}/wiki"),
+                "workflows": [],
+                "branches": ["master"],
+                "sessionInstalled": false,
+                "sessionOutdated": false
+            }));
+        }
         let info_path = format!("/repos/{repo}");
         let workflows_path = format!("/repos/{repo}/actions/workflows?per_page=100");
         let branches_path = format!("/repos/{repo}/branches?per_page=100");
@@ -2678,6 +2742,7 @@ impl Core {
 
     pub(crate) async fn install(&self, body: &Value) -> Res {
         let repo = need_repo(body)?;
+        no_wiki(&repo)?;
         let named = text(body, "name");
         let file = if named.is_empty() { SESSION_WORKFLOW } else { named };
         if !workflow_file(file) {
@@ -2716,6 +2781,7 @@ impl Core {
 
     pub(crate) async fn start(&self, body: &Value) -> Res {
         let repo = need_repo(body)?;
+        no_wiki(&repo)?;
         let workflow = text(body, "workflow");
         if !workflow_file(workflow) {
             return Err(fail("Pick a workflow first"));
@@ -2866,6 +2932,9 @@ impl Core {
 
     async fn runs(&self, body: &Value) -> Res {
         let repo = need_repo(body)?;
+        if wiki_of(&repo).is_some() {
+            return Ok(json!([]));
+        }
         let path = match body.get("workflow").and_then(Value::as_u64).filter(|id| *id > 0) {
             Some(id) => format!("/repos/{repo}/actions/workflows/{id}/runs?per_page=25"),
             None => format!("/repos/{repo}/actions/runs?per_page=25"),
