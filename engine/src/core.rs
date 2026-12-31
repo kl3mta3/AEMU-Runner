@@ -2180,8 +2180,12 @@ impl Core {
             let listed: std::collections::HashSet<String> = all.iter().map(|repo| text(repo, "full_name").to_lowercase()).collect();
             self.session.lock().unwrap().config.clones.keys().filter(|repo| !listed.contains(*repo)).cloned().collect()
         };
-        for found in futures_util::future::join_all(outside.iter().take(40).map(|repo| self.gh_path_repo(repo))).await {
-            if let Ok(found) = found {
+        let answers = futures_util::future::join_all(outside.iter().take(40).map(|repo| self.gh_path_repo(repo))).await;
+        for (saved, found) in outside.iter().zip(answers) {
+            let Ok(found) = found else { continue };
+            let full = text(&found, "full_name").to_string();
+            self.rename_clone(saved, &full);
+            if !all.iter().any(|repo| text(repo, "full_name").eq_ignore_ascii_case(&full)) {
                 all.push(found);
             }
         }
@@ -2365,6 +2369,15 @@ impl Core {
         self.save_config();
     }
 
+    fn rename_clone(&self, from: &str, to: &str) {
+        if to.is_empty() || from.eq_ignore_ascii_case(to) || self.clone_path(to).is_some() {
+            return;
+        }
+        let Some(path) = self.clone_path(from) else { return };
+        self.session.lock().unwrap().config.clones.remove(&from.to_lowercase());
+        self.remember_clone(to, &path);
+    }
+
     pub(crate) fn git_ctx(&self, path: PathBuf) -> Res<crate::git::Ctx> {
         let token = self.token()?;
         let session = self.session.lock().unwrap();
@@ -2460,6 +2473,10 @@ impl Core {
             }
         };
         let (dir, full) = tokio::task::spawn_blocking(move || crate::git::locate(&picked)).await.map_err(|_| fail("Could not read that folder"))??;
+        let full = match self.gh_path_repo(&full).await {
+            Ok(found) if !text(&found, "full_name").is_empty() => text(&found, "full_name").to_string(),
+            _ => full,
+        };
         self.remember_clone(&full, &dir);
         Ok(json!({ "picked": true, "repo": full, "path": dir.to_string_lossy() }))
     }
