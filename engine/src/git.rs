@@ -501,16 +501,32 @@ fn merge_heads(repo: &Repository) -> Vec<Oid> {
         .unwrap_or_default()
 }
 
+fn every_change(repo: &Repository) -> Res<Vec<String>> {
+    let mut options = StatusOptions::new();
+    options.include_untracked(true).recurse_untracked_dirs(true).include_ignored(false).exclude_submodules(true);
+    let statuses = repo.statuses(Some(&mut options))?;
+    Ok(statuses
+        .iter()
+        .filter(|entry| kind(entry.status()).is_some())
+        .filter_map(|entry| entry.path().map(String::from))
+        .filter(|path| !path.ends_with('/'))
+        .collect())
+}
+
 fn commit(ctx: &Ctx, body: &Value, git: Option<&Path>) -> Res {
     let repo = Repository::open(&ctx.path)?;
     let message = message(body)?;
-    let wanted = paths(body)?;
     let special = repo.state() != RepositoryState::Clean;
+    let all = body["all"] == true;
+    if all && special {
+        return Err(fail("A merge is waiting here. Finish it in the Repo tab first."));
+    }
+    let wanted = if all { every_change(&repo)? } else { paths(body)? };
     if let Some(name) = marked(&repo) {
         return Err(fail(format!("{name} still has conflict markers. Fix the file first.")));
     }
     if !special && wanted.is_empty() {
-        return Err(fail("Tick at least one file to commit"));
+        return Err(fail(if all { "There is nothing to commit" } else { "Tick at least one file to commit" }));
     }
     if let Some(git) = git {
         if special {
@@ -907,6 +923,61 @@ pub fn clone(ctx: &Ctx, url: &str) -> Res<()> {
     Ok(())
 }
 
+pub fn unpublished(path: &Path) -> Option<PathBuf> {
+    match Repository::open(path).or_else(|_| Repository::discover(path)) {
+        Ok(repo) if origin_url(&repo).is_empty() => repo.workdir().map(Path::to_path_buf),
+        Ok(_) => None,
+        Err(_) => path.is_dir().then(|| path.to_path_buf()),
+    }
+}
+
+fn looks_secret(path: &str) -> bool {
+    let name = path.rsplit('/').next().unwrap_or(path).to_lowercase();
+    let ending = [".jks", ".keystore", ".p8", ".p12", ".pfx", ".pem", ".key", ".mobileprovision"].iter().any(|end| name.ends_with(end));
+    let env = (name == ".env" || name.starts_with(".env.")) && ![".example", ".sample", ".template"].iter().any(|end| name.ends_with(end));
+    let account = name.ends_with(".json") && (name.contains("service-account") || name.contains("service_account") || name == "credentials.json");
+    ending || env || account
+}
+
+pub fn start(ctx: &Ctx, url: &str) -> Res {
+    let repo = match Repository::open(&ctx.path) {
+        Ok(repo) => repo,
+        Err(_) => {
+            let mut options = git2::RepositoryInitOptions::new();
+            options.initial_head("main").no_reinit(true).external_template(false);
+            Repository::init_opts(&ctx.path, &options)?
+        }
+    };
+    if origin_url(&repo).is_empty() {
+        repo.remote("origin", url)?;
+    }
+    let mut files = 0;
+    let mut large: Vec<String> = Vec::new();
+    let mut secret: Vec<String> = Vec::new();
+    let mut problem = None;
+    if head_oid(&repo).is_none() {
+        let attributes = ctx.path.join(".gitattributes");
+        if !attributes.exists() {
+            std::fs::write(&attributes, "* text=auto\n").map_err(|error| fail(format!("Could not write .gitattributes: {error}")))?;
+        }
+        let found = every_change(&repo)?;
+        large = found
+            .iter()
+            .filter(|path| ctx.path.join(path).metadata().map(|data| data.len() > 100 * 1024 * 1024).unwrap_or(false))
+            .cloned()
+            .collect();
+        secret = found.iter().filter(|path| looks_secret(path)).cloned().collect();
+        if large.is_empty() && !found.is_empty() {
+            let git = if needs(&repo).is_empty() { None } else { ctx.git.as_deref() };
+            match commit(ctx, &json!({ "summary": "Initial commit", "all": true }), git) {
+                Ok(_) => files = found.len(),
+                Err(error) => problem = Some(error.message),
+            }
+        }
+    }
+    Ok(json!({ "files": files, "large": large, "secret": secret, "problem": problem, "commits": head_oid(&repo).is_some() }))
+}
+
 pub fn locate(path: &Path) -> Res<(PathBuf, String)> {
     let repo = Repository::open(path).or_else(|_| Repository::discover(path)).map_err(|_| fail("That folder is not a git repository"))?;
     let dir = repo.workdir().ok_or_else(|| fail("That folder is not a working copy"))?.to_path_buf();
@@ -1056,25 +1127,33 @@ fn squash(ctx: &Ctx) -> Res {
     Ok(json!({}))
 }
 
-pub fn brief(ctx: &Ctx, refresh: bool) -> Value {
+pub fn brief(ctx: &Ctx, refresh: bool, exact: bool) -> Value {
     let Ok(repo) = Repository::open(&ctx.path) else { return json!({ "missing": true }) };
+    let mut unread = None;
     if refresh {
         let wants_git = !needs(&repo).is_empty();
-        let _ = match ctx.git.as_deref().filter(|_| wants_git) {
+        let fetched = match ctx.git.as_deref().filter(|_| wants_git) {
             Some(git) => run_git(ctx, git, &["fetch", "--prune", "origin"]).map(|_| ()),
             None => fetch_in(&repo, ctx),
         };
+        unread = fetched.err().map(|error| error.message);
     }
     let branch = current(&repo);
     let mut options = StatusOptions::new();
     options.include_untracked(true).recurse_untracked_dirs(false).include_ignored(false).exclude_submodules(true);
-    let changes = repo.statuses(Some(&mut options)).map(|found| found.iter().filter(|entry| kind(entry.status()).is_some()).count()).unwrap_or(0);
+    let changes = if exact {
+        every_change(&repo).map(|found| found.len()).unwrap_or(0)
+    } else {
+        repo.statuses(Some(&mut options)).map(|found| found.iter().filter(|entry| kind(entry.status()).is_some()).count()).unwrap_or(0)
+    };
     let mut ahead = unpushed(&repo, 1000).len();
     let mut behind = 0;
+    let mut upstream = false;
     if let (Some(name), Some(local)) = (&branch, head_oid(&repo)) {
         if let Ok(found) = repo.find_branch(name, BranchType::Local) {
             if let Ok(other) = found.upstream() {
                 if let Some(target) = other.get().target() {
+                    upstream = true;
                     if let Ok((a, b)) = repo.graph_ahead_behind(local, target) {
                         ahead = a;
                         behind = b;
@@ -1083,7 +1162,18 @@ pub fn brief(ctx: &Ctx, refresh: bool) -> Value {
             }
         }
     }
-    json!({ "branch": branch, "changes": changes, "ahead": ahead, "behind": behind })
+    let on_github = repo.references_glob("refs/remotes/origin/*").map(|mut found| found.next().is_some()).unwrap_or(false);
+    let gone = !upstream && on_github && branch.as_ref().is_some_and(|name| repo.branch_upstream_name(&format!("refs/heads/{name}")).is_ok());
+    json!({
+        "branch": branch,
+        "changes": changes,
+        "ahead": ahead,
+        "behind": behind,
+        "upstream": upstream,
+        "gone": gone,
+        "busy": repo.state() != RepositoryState::Clean,
+        "unread": unread
+    })
 }
 
 pub fn run(op: &str, ctx: &Ctx, body: &Value) -> Res {

@@ -238,6 +238,8 @@ struct Config {
     app: Option<AppInfo>,
     #[serde(default, skip_serializing_if = "HashMap::is_empty")]
     clones: HashMap<String, String>,
+    #[serde(default, skip_serializing_if = "HashMap::is_empty")]
+    lost: HashMap<String, String>,
 }
 
 #[derive(PartialEq)]
@@ -279,6 +281,7 @@ struct Session {
     resumed: bool,
     prices: Option<Value>,
     open: HashMap<String, bool>,
+    folder: Option<PathBuf>,
 }
 
 pub type Notice = Box<dyn Fn(&str, &str) + Send + Sync>;
@@ -1351,6 +1354,21 @@ fn items_yaml(value: &serde_yaml::Value) -> usize {
     value.as_sequence().map(Vec::len).unwrap_or(0)
 }
 
+fn repo_name(given: &str) -> String {
+    let mut name = String::new();
+    let mut swapped = false;
+    for c in given.trim().chars() {
+        let fine = c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_');
+        if fine {
+            name.push(c);
+        } else if !swapped {
+            name.push('-');
+        }
+        swapped = !fine;
+    }
+    name
+}
+
 fn run_states(status: &str) -> &'static [&'static str] {
     match status {
         "queued" => &["queued", "waiting", "pending", "requested"],
@@ -2244,9 +2262,12 @@ impl Core {
     }
 
     async fn create_repo(&self, body: &Value) -> Res {
-        let name = text(body, "name");
-        if !word(name) || name.len() > 100 {
-            return Err(fail("Use only letters, numbers, dots, dashes and underscores in the repository name"));
+        let name = repo_name(text(body, "name"));
+        if !name.chars().any(|c| c.is_ascii_alphanumeric()) {
+            return Err(fail("Give the repository a name with at least one letter or number"));
+        }
+        if name.len() > 100 {
+            return Err(fail("GitHub allows at most 100 characters in a repository name"));
         }
         let owner = text(body, "owner");
         let me = self.session.lock().unwrap().user.as_ref().and_then(|user| user["login"].as_str().map(String::from)).unwrap_or_default();
@@ -2258,7 +2279,7 @@ impl Core {
             return Err(fail("Pick an organization first"));
         };
         let private = body.get("private").and_then(Value::as_bool).unwrap_or(true);
-        let made = self.gh(Method::POST, &path, Some(json!({ "name": name, "private": private, "auto_init": true }))).await?;
+        let made = self.gh(Method::POST, &path, Some(json!({ "name": name, "private": private, "auto_init": body["empty"] != true }))).await?;
         Ok(json!({ "repo": slim_repo(&made) }))
     }
 
@@ -2361,22 +2382,46 @@ impl Core {
 
     pub(crate) fn clone_path(&self, repo: &str) -> Option<PathBuf> {
         let key = repo.to_lowercase();
-        let found = self.session.lock().unwrap().config.clones.get(&key).map(PathBuf::from)?;
-        if found.join(".git").exists() {
-            return Some(found);
+        let known = self.session.lock().unwrap().config.clones.get(&key).map(PathBuf::from);
+        if let Some(found) = known {
+            if found.join(".git").exists() {
+                return Some(found);
+            }
+            let mut session = self.session.lock().unwrap();
+            if let Some(path) = session.config.clones.remove(&key) {
+                session.config.lost.insert(key, path);
+            }
+            drop(session);
+            self.save_config();
+            return None;
         }
-        self.session.lock().unwrap().config.clones.remove(&key);
-        self.save_config();
-        None
+        let back = self.lost_path(repo).filter(|path| path.join(".git").exists())?;
+        self.remember_clone(repo, &back);
+        Some(back)
+    }
+
+    fn lost_path(&self, repo: &str) -> Option<PathBuf> {
+        self.session.lock().unwrap().config.lost.get(&repo.to_lowercase()).map(PathBuf::from)
+    }
+
+    fn free_place(path: &std::path::Path) -> bool {
+        let empty = std::fs::read_dir(path).map(|mut entries| entries.next().is_none()).unwrap_or(!path.exists());
+        empty && path.parent().is_some_and(|parent| parent.is_dir())
     }
 
     pub(crate) fn forget_clones(&self, under: &std::path::Path) {
-        self.session.lock().unwrap().config.clones.retain(|_, path| !std::path::Path::new(path).starts_with(under));
+        let mut session = self.session.lock().unwrap();
+        session.config.clones.retain(|_, path| !std::path::Path::new(path).starts_with(under));
+        session.config.lost.retain(|_, path| !std::path::Path::new(path).starts_with(under));
+        drop(session);
         self.save_config();
     }
 
     pub(crate) fn remember_clone(&self, repo: &str, path: &std::path::Path) {
-        self.session.lock().unwrap().config.clones.insert(repo.to_lowercase(), path.to_string_lossy().to_string());
+        let mut session = self.session.lock().unwrap();
+        session.config.lost.remove(&repo.to_lowercase());
+        session.config.clones.insert(repo.to_lowercase(), path.to_string_lossy().to_string());
+        drop(session);
         self.save_config();
     }
 
@@ -2402,6 +2447,7 @@ impl Core {
     async fn git_local(&self, body: &Value) -> Res {
         use futures_util::StreamExt;
         let refresh = body["refresh"] == true;
+        let exact = body["exact"] == true;
         let known: Vec<String> = self.session.lock().unwrap().config.clones.keys().cloned().collect();
         let mut places = Vec::new();
         for repo in known {
@@ -2411,7 +2457,7 @@ impl Core {
         }
         let mut list: Vec<Value> = futures_util::stream::iter(places.into_iter().map(|(repo, ctx)| async move {
             let path = ctx.path.to_string_lossy().to_string();
-            let mut found = tokio::task::spawn_blocking(move || crate::git::brief(&ctx, refresh)).await.unwrap_or_else(|_| json!({ "missing": true }));
+            let mut found = tokio::task::spawn_blocking(move || crate::git::brief(&ctx, refresh, exact)).await.unwrap_or_else(|_| json!({ "missing": true }));
             found["repo"] = json!(repo);
             found["path"] = json!(path);
             found
@@ -2430,6 +2476,7 @@ impl Core {
             "gitLocate" => return self.git_locate(body).await,
             "gitFind" => return self.git_find(body).await,
             "gitClone" => return self.git_clone(body).await,
+            "gitPublish" => return self.git_publish(body).await,
             "gitLocal" => return self.git_local(body).await,
             _ => {}
         }
@@ -2442,7 +2489,8 @@ impl Core {
                 return Ok(json!({}));
             }
             "gitStatus" if found.is_none() => {
-                return Ok(json!({ "local": false, "hasGit": crate::git::find_git().is_some(), "canGit": crate::git::can_use_git() }));
+                let lost = self.lost_path(&repo).filter(|path| Self::free_place(path)).map(|path| path.to_string_lossy().to_string());
+                return Ok(json!({ "local": false, "lost": lost, "hasGit": crate::git::find_git().is_some(), "canGit": crate::git::can_use_git() }));
             }
             _ => {}
         }
@@ -2483,6 +2531,13 @@ impl Core {
                 None => return Ok(json!({ "picked": false })),
             }
         };
+        let look = picked.clone();
+        if let Some(dir) = tokio::task::spawn_blocking(move || crate::git::unpublished(&look)).await.map_err(|_| fail("Could not read that folder"))? {
+            let name = dir.file_name().map(|name| name.to_string_lossy().to_string()).unwrap_or_default();
+            let path = dir.to_string_lossy().to_string();
+            self.session.lock().unwrap().folder = Some(dir);
+            return Ok(json!({ "picked": true, "unpublished": true, "name": name, "path": path }));
+        }
         let (dir, full) = tokio::task::spawn_blocking(move || crate::git::locate(&picked)).await.map_err(|_| fail("Could not read that folder"))??;
         let full = match self.gh_path_repo(&full).await {
             Ok(found) if !text(&found, "full_name").is_empty() => text(&found, "full_name").to_string(),
@@ -2492,22 +2547,56 @@ impl Core {
         Ok(json!({ "picked": true, "repo": full, "path": dir.to_string_lossy() }))
     }
 
+    async fn git_publish(&self, body: &Value) -> Res {
+        let dir = self.session.lock().unwrap().folder.clone().ok_or_else(|| fail("Choose the folder first"))?;
+        let mut existed = false;
+        let made = match self.create_repo(&json!({ "name": body["name"], "owner": body["owner"], "private": body["private"], "empty": true })).await {
+            Ok(made) => made["repo"].clone(),
+            Err(error) if error.status == 422 => {
+                let name = repo_name(text(body, "name"));
+                let me = self.session.lock().unwrap().user.as_ref().and_then(|user| user["login"].as_str().map(String::from)).unwrap_or_default();
+                let owner = if text(body, "owner").is_empty() { me } else { text(body, "owner").to_string() };
+                let Ok(found) = self.gh(Method::GET, &format!("/repos/{owner}/{name}"), None).await else { return Err(error) };
+                let branches = self.gh(Method::GET, &format!("/repos/{owner}/{name}/branches?per_page=1"), None).await?;
+                if branches.as_array().map(|list| !list.is_empty()).unwrap_or(true) {
+                    return Err(fail(format!("{owner}/{name} is already on GitHub and has files in it. Choose another name.")));
+                }
+                existed = true;
+                slim_repo(&found)
+            }
+            Err(error) => return Err(error),
+        };
+        let full = text(&made, "full").to_string();
+        let ctx = self.git_ctx(dir.clone())?;
+        let url = format!("https://github.com/{full}.git");
+        let mut done = tokio::task::spawn_blocking(move || crate::git::start(&ctx, &url)).await.map_err(|_| fail("That did not finish"))??;
+        self.remember_clone(&full, &dir);
+        self.session.lock().unwrap().folder = None;
+        done["repo"] = made;
+        done["existed"] = json!(existed);
+        done["path"] = json!(dir.to_string_lossy());
+        Ok(done)
+    }
+
     async fn git_clone(&self, body: &Value) -> Res {
         let repo = need_repo(body)?;
         if self.clone_path(&repo).is_some() {
             return Err(fail("This repository is already on this PC"));
         }
         let given = text(body, "into");
-        let parent = if self.dev && !given.is_empty() {
-            PathBuf::from(given)
+        let dest = if body["again"] == true {
+            self.lost_path(&repo).ok_or_else(|| fail("AEMU does not remember a folder for this repository"))?
         } else {
-            match crate::dialogs::pick_folder("Choose where to put the repository folder").await {
-                Some(folder) => folder,
-                None => return Ok(json!({ "picked": false })),
-            }
+            let parent = if self.dev && !given.is_empty() {
+                PathBuf::from(given)
+            } else {
+                match crate::dialogs::pick_folder("Choose where to put the repository folder").await {
+                    Some(folder) => folder,
+                    None => return Ok(json!({ "picked": false })),
+                }
+            };
+            parent.join(repo.rsplit('/').next().unwrap_or("repository"))
         };
-        let folder = repo.rsplit('/').next().unwrap_or("repository").to_string();
-        let dest = parent.join(&folder);
         let taken = std::fs::read_dir(&dest).map(|mut entries| entries.next().is_some()).unwrap_or(false);
         if taken {
             return Err(fail(format!("{} already exists and is not empty", dest.display())));
