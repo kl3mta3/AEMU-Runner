@@ -1351,6 +1351,17 @@ fn items_yaml(value: &serde_yaml::Value) -> usize {
     value.as_sequence().map(Vec::len).unwrap_or(0)
 }
 
+fn run_states(status: &str) -> &'static [&'static str] {
+    match status {
+        "queued" => &["queued", "waiting", "pending", "requested"],
+        "running" => &["in_progress"],
+        "succeeded" => &["success"],
+        "cancelled" => &["cancelled"],
+        "failed" => &["failure", "timed_out", "startup_failure"],
+        _ => &[],
+    }
+}
+
 fn slim_run(run: &Value) -> Value {
     json!({
         "id": run["id"],
@@ -2864,15 +2875,33 @@ impl Core {
         Ok(repos)
     }
 
+    async fn runs_page(&self, path: &str, most: usize, status: &str) -> Res<Vec<Value>> {
+        let states = run_states(status);
+        if states.is_empty() {
+            return Ok(items(&self.gh(Method::GET, path, None).await?, "workflow_runs"));
+        }
+        let mut runs: Vec<Value> = Vec::new();
+        for found in futures_util::future::join_all(states.iter().map(|state| async move { self.gh(Method::GET, &format!("{path}&status={state}"), None).await })).await {
+            for run in items(&found?, "workflow_runs") {
+                if !runs.iter().any(|had| had["id"] == run["id"]) {
+                    runs.push(run);
+                }
+            }
+        }
+        runs.sort_by(|a, b| text(b, "created_at").cmp(text(a, "created_at")));
+        runs.truncate(most);
+        Ok(runs)
+    }
+
     async fn runs_all(&self, body: &Value) -> Res {
         use futures_util::StreamExt;
         let repos = Self::repo_list(body)?;
+        let status = text(body, "status");
         let found: Vec<(String, Result<Value, Fail>)> = futures_util::stream::iter(repos.into_iter().map(|repo| async move {
-            let data = match self.gh(Method::GET, &format!("/repos/{repo}/actions/runs?per_page=10"), None).await {
-                Ok(data) => data,
+            let runs = match self.runs_page(&format!("/repos/{repo}/actions/runs?per_page=10"), 10, status).await {
+                Ok(runs) => runs,
                 Err(error) => return (repo, Err(error)),
             };
-            let runs = items(&data, "workflow_runs");
             if runs.is_empty() {
                 return (repo, Ok(json!([])));
             }
@@ -2957,15 +2986,15 @@ impl Core {
             None => format!("/repos/{repo}/actions/runs?per_page=25"),
         };
         let builds_path = format!("/repos/{repo}/actions/artifacts?per_page=100");
-        let (data, builds) = tokio::join!(self.gh(Method::GET, &path, None), self.gh(Method::GET, &builds_path, None));
-        let data = data?;
+        let (found, builds) = tokio::join!(self.runs_page(&path, 25, text(body, "status")), self.gh(Method::GET, &builds_path, None));
+        let found = found?;
         let builds: Vec<Value> = builds
             .map(|found| items(&found, "artifacts"))
             .unwrap_or_default()
             .into_iter()
             .filter(|build| !build["name"].as_str().unwrap_or("").starts_with("aemu-answer-"))
             .collect();
-        let runs: Vec<Value> = items(&data, "workflow_runs")
+        let runs: Vec<Value> = found
             .iter()
             .map(|run| {
                 let mut slim = slim_run(run);
