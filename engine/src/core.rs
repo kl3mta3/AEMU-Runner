@@ -74,6 +74,17 @@ pub enum Page {
     Redirect(String),
 }
 
+#[derive(Default)]
+struct Refused {
+    since: u64,
+    times: u32,
+    again: u64,
+}
+
+const REFUSED_TIMES: u32 = 5;
+const REFUSED_MS: u64 = 15 * 60_000;
+const CANCELLED: &str = "GitHub confirmed that it cancelled this sign-in. That happens when AEMU is removed under Applications in your GitHub settings, or when one account has more than ten AEMU sign-ins, counting every computer, runner and phone.";
+
 pub enum Store {
     Keyring,
     Memory(Mutex<HashMap<String, String>>),
@@ -295,6 +306,7 @@ pub struct Core {
     renewing: tokio::sync::Mutex<()>,
     resuming: tokio::sync::Mutex<u64>,
     doubt: std::sync::atomic::AtomicBool,
+    refused: Mutex<Refused>,
     base: OnceLock<String>,
     pub(crate) db: crate::db::Db,
     pub(crate) me: OnceLock<std::sync::Weak<Core>>,
@@ -1447,6 +1459,7 @@ impl Core {
             renewing: tokio::sync::Mutex::new(()),
             resuming: tokio::sync::Mutex::new(0),
             doubt: std::sync::atomic::AtomicBool::new(false),
+            refused: Mutex::new(Refused::default()),
             base: OnceLock::new(),
         }
     }
@@ -1527,7 +1540,12 @@ impl Core {
 
     fn ended(&self, why: &str) {
         self.sign_out();
+        self.accepted();
         let _ = self.db.set_setting("signedOut", &json!({ "at": now(), "why": why }));
+        let mut past = self.db.setting("signOuts").and_then(|value| value.as_array().cloned()).unwrap_or_default();
+        past.push(json!({ "at": now(), "why": why }));
+        let extra = past.len().saturating_sub(20);
+        let _ = self.db.set_setting("signOuts", &json!(past[extra..]));
         if self.is_runner() {
             println!("The GitHub sign-in ended: {why}");
         }
@@ -1550,7 +1568,66 @@ impl Core {
     }
 
     pub(crate) fn in_doubt(&self) -> bool {
-        self.doubt.swap(false, std::sync::atomic::Ordering::Relaxed)
+        let due = {
+            let mut refused = self.refused.lock().unwrap();
+            let due = refused.again > 0 && now() >= refused.again;
+            if due {
+                refused.again = 0;
+            }
+            due
+        };
+        let waiting = self.refused.lock().unwrap().again > 0;
+        due || (!waiting && self.doubt.swap(false, std::sync::atomic::Ordering::Relaxed))
+    }
+
+    async fn cancelled(&self, token: &str) -> Option<bool> {
+        if !token.starts_with("gho_") || OAUTH_SECRET.is_empty() {
+            return None;
+        }
+        let answer = self
+            .http
+            .post(format!("{}/applications/{OAUTH_CLIENT}/token", api_base()))
+            .basic_auth(OAUTH_CLIENT, Some(OAUTH_SECRET))
+            .header("Accept", "application/vnd.github+json")
+            .timeout(std::time::Duration::from_secs(10))
+            .json(&json!({ "access_token": token }))
+            .send()
+            .await
+            .ok()?;
+        match answer.status().as_u16() {
+            200 => Some(false),
+            404 => Some(true),
+            _ => None,
+        }
+    }
+
+    async fn refused(&self, token: &str, message: &str) -> bool {
+        let verdict = self.cancelled(token).await;
+        if verdict == Some(true) {
+            self.ended(CANCELLED);
+            return true;
+        }
+        let (times, since) = {
+            let mut refused = self.refused.lock().unwrap();
+            if refused.times == 0 {
+                refused.since = now();
+            }
+            refused.times += 1;
+            refused.again = now() + 30_000;
+            (refused.times, refused.since)
+        };
+        if verdict.is_none() && times >= REFUSED_TIMES && now().saturating_sub(since) >= REFUSED_MS {
+            self.ended(&format!("GitHub kept answering \"{message}\" for {} minutes.", now().saturating_sub(since) / 60_000));
+            return true;
+        }
+        if self.is_runner() && times == 1 {
+            println!("GitHub answered \"{message}\", but has not cancelled the sign-in. It is kept and tried again.");
+        }
+        false
+    }
+
+    fn accepted(&self) {
+        *self.refused.lock().unwrap() = Refused::default();
     }
 
     pub(crate) async fn check_in(&self) {
@@ -1558,10 +1635,18 @@ impl Core {
         if self.token().is_err() {
             return;
         }
-        if let Err(error) = self.gh(Method::GET, "/user", None).await {
-            if error.status == 401 && self.token().is_ok() {
-                self.ended(&format!("GitHub answered \"{}\".", error.message));
+        if self.refused.lock().unwrap().again > now() {
+            return;
+        }
+        let token = self.token().unwrap_or_default();
+        match self.gh(Method::GET, "/user", None).await {
+            Ok(_) => self.accepted(),
+            Err(error) if error.status == 401 => {
+                if self.token().ok().is_some_and(|held| held == token) {
+                    self.refused(&token, &error.message).await;
+                }
             }
+            Err(_) => {}
         }
     }
 
@@ -1591,11 +1676,14 @@ impl Core {
             .await;
         match result {
             Ok(()) => self.keep_login(),
-            Err(error) if error.status == 401 => self.ended(&format!("GitHub answered \"{}\".", error.message)),
             Err(error) => {
+                let refused = error.status == 401;
+                if refused && self.store.load("login").is_some() && self.refused(token, &error.message).await {
+                    return;
+                }
                 self.session.lock().unwrap().resumed = false;
-                *wait = now() + 5000;
-                if self.is_runner() {
+                *wait = now() + if refused { 20_000 } else { 5000 };
+                if self.is_runner() && !refused {
                     println!("GitHub could not be reached to sign in ({}). The sign-in is kept and tried again.", error.message);
                 }
             }
@@ -1626,6 +1714,7 @@ impl Core {
                 self.session.lock().unwrap().user = Some(user);
                 let before = self.store.load("login").and_then(|text| serde_json::from_str::<Value>(&text).ok()).and_then(|saved| saved["token"].as_str().map(String::from));
                 self.keep_login();
+                self.accepted();
                 let _ = self.db.set_setting("signedOut", &Value::Null);
                 if let Some(old) = before.filter(|old| Some(old.as_str()) != self.token().ok().as_deref()) {
                     self.let_go(&old).await;
@@ -3477,5 +3566,114 @@ mod live_tests {
                 Err(error) => println!("{}: {error}", entry.path().display()),
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::{AtomicU16, Ordering};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    static USER: AtomicU16 = AtomicU16::new(200);
+    static CHECK: AtomicU16 = AtomicU16::new(200);
+
+    async fn github() {
+        let door = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        std::env::set_var("AEMU_TEST_API", format!("http://{}", door.local_addr().unwrap()));
+        tokio::spawn(async move {
+            while let Ok((mut line, _)) = door.accept().await {
+                tokio::spawn(async move {
+                    let mut heard = vec![0u8; 8192];
+                    let size = line.read(&mut heard).await.unwrap_or(0);
+                    let asked = String::from_utf8_lossy(&heard[..size]).to_string();
+                    let (status, body) = if asked.starts_with("GET /user ") {
+                        let status = USER.load(Ordering::SeqCst);
+                        (status, if status == 200 { "{\"login\":\"alexdemo\"}" } else { "{\"message\":\"Bad credentials\"}" })
+                    } else if asked.starts_with("POST /applications/") {
+                        (CHECK.load(Ordering::SeqCst), "{}")
+                    } else {
+                        (200, "{}")
+                    };
+                    let _ = line.write_all(format!("HTTP/1.1 {status} X\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).as_bytes()).await;
+                });
+            }
+        });
+    }
+
+    fn says(user: u16, check: u16) {
+        USER.store(user, Ordering::SeqCst);
+        CHECK.store(check, Ordering::SeqCst);
+    }
+
+    fn saved() -> Core {
+        let store = Store::memory();
+        store.save("login", Some("{\"token\":\"gho_demo\",\"refresh\":null,\"expires\":0,\"client\":null}"));
+        Core::new(store, true)
+    }
+
+    fn wait_over(core: &Core) {
+        core.refused.lock().unwrap().again = 0;
+    }
+
+    #[tokio::test]
+    async fn a_sign_in_is_kept_until_github_cancels_it() {
+        github().await;
+
+        says(200, 200);
+        let core = saved();
+        core.resume().await;
+        assert!(core.signed_in());
+        says(401, 200);
+        for _ in 0..8 {
+            core.check_in().await;
+            wait_over(&core);
+        }
+        core.refused.lock().unwrap().since = 1;
+        core.check_in().await;
+        assert!(core.signed_in() && core.keeps_login());
+        says(200, 200);
+        wait_over(&core);
+        core.check_in().await;
+        assert!(core.signed_in() && core.refused.lock().unwrap().times == 0);
+
+        says(401, 404);
+        core.check_in().await;
+        assert!(!core.signed_in() && !core.keeps_login());
+        assert!(core.db.setting("signedOut").unwrap()["why"].as_str().unwrap().contains("confirmed"));
+        assert_eq!(core.db.setting("signOuts").unwrap().as_array().unwrap().len(), 1);
+
+        says(200, 200);
+        let core = saved();
+        core.resume().await;
+        says(401, 503);
+        for _ in 0..8 {
+            core.check_in().await;
+            wait_over(&core);
+        }
+        assert!(core.signed_in() && core.keeps_login());
+        core.refused.lock().unwrap().since = now() - REFUSED_MS - 1;
+        core.check_in().await;
+        assert!(!core.signed_in() && !core.keeps_login());
+
+        says(401, 200);
+        let core = saved();
+        core.resume().await;
+        assert!(!core.signed_in() && core.keeps_login());
+        assert!(core.state().unwrap()["retrying"] == true);
+        says(200, 200);
+        *core.resuming.lock().await = 0;
+        core.resume().await;
+        assert!(core.signed_in());
+
+        says(401, 404);
+        let core = saved();
+        core.resume().await;
+        assert!(!core.signed_in() && !core.keeps_login());
+
+        says(401, 200);
+        let core = saved();
+        assert!(core.call("loginToken", json!({ "token": "gho_other" })).await.is_err());
+        assert!(core.keeps_login());
     }
 }
