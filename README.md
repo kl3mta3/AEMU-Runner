@@ -53,7 +53,7 @@ This listens on port 4790 of the machine. Put it behind HTTPS before pairing ove
 1. In AEMU click **Settings**, then **Runners**, then **+**.
 2. Enter a name and the runner's address, such as `https://runner.example.com` or `http://192.168.1.20:4790`.
 3. Leave **Pair with** on **The runner's secret**. Click **Generate** for a new runner, or paste the secret you already made, and click **Pair**.
-4. Click **Sign the runner in to GitHub**. AEMU shows a code; enter it on GitHub. The runner gets its own sign-in. Your computer's sign-in is never copied to it. The sign-in is kept through restarts, redeploys and times when GitHub cannot be reached; the runner keeps trying and carries on by itself. It only ends if GitHub cancels it, and the runner's card and Monitor then say when and why. GitHub keeps at most ten AEMU sign-ins for each person and cancels the one used longest ago when there are more. Signing out of AEMU on a computer frees that computer's; signing out a runner or the phone app does not, but you can clear old ones on GitHub under Settings, Applications, Authorized OAuth Apps, which signs AEMU out everywhere.
+4. Click **Sign the runner in to GitHub**. AEMU shows a code; enter it on GitHub. The runner gets its own sign-in. Your computer's sign-in is never copied to it. The sign-in is kept through restarts, redeploys and times when GitHub cannot be reached; the runner keeps trying and carries on by itself. It only ends if GitHub cancels it, and the runner's card and Monitor then say when and why. GitHub keeps at most ten AEMU sign-ins for each person and cancels the one used longest ago when there are more. Signing out of AEMU on a computer frees that computer's; signing out a runner or the phone app does not, but you can clear old ones on GitHub under Settings, Applications, Authorized OAuth Apps, which signs AEMU out everywhere. To keep an always-on runner signed in without you, put a GitHub token in its `AEMU_GITHUB_TOKEN` setting: if its sign-in ever ends, it signs itself in again.
 
 ## Who can get in
 
@@ -70,7 +70,7 @@ This listens on port 4790 of the machine. Put it behind HTTPS before pairing ove
 
 ## Monitor
 
-Click **Monitor** on a runner in AEMU. It opens a window that shows what is running now, the runner's Scheduled Tasks, recent runs and paired devices. From it you can stop what is running, turn tasks on and off, run or remove them, revoke devices, clear the cache, refresh the secret, and turn the relay, the video relay, the ntfy server, webhooks and direct-connection checks on or off. Each switch is remembered by the runner and takes effect at once, with no restart. Making and editing tasks stays in the Schedule tab.
+Click **Monitor** on a runner in AEMU. It opens a window that shows what is running now, the runner's Scheduled Tasks, recent runs and paired devices. Recent runs are in a list of their own that scrolls and holds the last 200; two lists above it show only running or finished runs, or only those that succeeded, failed, were missed or were stopped. From it you can stop what is running, turn tasks on and off, run or remove them, revoke devices, clear the cache, refresh the secret, and turn the relay, the video relay, the ntfy server, webhooks and direct-connection checks on or off. Each switch is remembered by the runner and takes effect at once, with no restart. Making and editing tasks stays in the Schedule tab.
 
 - **Clear the cache** deletes the runner's own copies of your repositories. Nothing on GitHub is touched. It is refused while something is running.
 - **Refresh the secret** gives the runner a new secret straight away, with no restart. Paired devices stay paired. The runner remembers the new one itself; if you later change `AEMU_SECRET_HASH` in its settings, that value takes over.
@@ -151,7 +151,8 @@ Open the same UDP ports to the server if you use direct-connection checks or the
 | `AEMU_HOME` | Where it keeps its data (default `/data`; keep this on a volume) |
 | `AEMU_SECRET_HASH` | The hash of the runner's secret. AEMU makes the line for you with **Generate** |
 | `AEMU_PAIR_CODE` | Only used when no secret is set: your own pairing code, at least 8 letters or numbers |
-| `AEMU_GITHUB_TOKEN` | Sign in with a GitHub token instead of the code from AEMU |
+| `AEMU_GITHUB_TOKEN` | Optional. A GitHub personal access token that keeps the runner signed in without you. The runner uses it whenever it is not signed in: when it starts, and by itself if GitHub ends its sign-in, trying again every 5 minutes until GitHub accepts it. A classic token needs the scopes `repo`, `workflow`, `read:org` and `user`. Signing the runner out from AEMU holds until the runner restarts or is signed in again |
+| `AEMU_OAUTH_SECRET` | Optional. The client secret of AEMU's GitHub app, 40 letters and numbers. With it the runner asks GitHub whether a sign-in was really cancelled before giving it up, and cancels the old sign-in on GitHub when it is signed out or signed in again. Without it the runner gives up a sign-in only after GitHub has refused it for 15 minutes |
 | `AEMU_VAULT_KEY` | 64 hex characters used to encrypt the runner's stored secrets; without it the runner makes its own key file in its data folder |
 | `AEMU_PAIR_LIMITS` | Set to `off` to turn the pairing rate limit and address blocking off completely. For testing only; the runner prints a warning when it starts |
 | `AEMU_PAIR_TRIES_PER_MINUTE` | Pairing tries each address gets a minute (default 5). Raise it while testing |

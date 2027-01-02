@@ -164,6 +164,8 @@ async fn about_for(runner: &Runner, device: &str, owner: bool) -> Value {
     found["signedIn"] = state["signedIn"].clone();
     found["signedOut"] = state["signedOut"].clone();
     found["retrying"] = state["retrying"].clone();
+    found["spare"] = state["spare"].clone();
+    found["checks"] = state["checks"].clone();
     found["user"] = state["user"].clone();
     found["login"] = state["login"].clone();
     found["device"] = json!(device);
@@ -932,14 +934,13 @@ async fn main() {
     let port: u16 = std::env::var("AEMU_PORT").ok().and_then(|given| given.parse().ok()).unwrap_or(4790);
     let host_port: Option<u16> = std::env::var("AEMU_HOST_PORT").ok().and_then(|given| given.trim().parse().ok());
     let _ = core.call("state", json!({})).await;
-    if !core.signed_in() {
-        if let Ok(token) = std::env::var("AEMU_GITHUB_TOKEN") {
-            if !token.trim().is_empty() {
-                match core.call("loginToken", json!({ "token": token.trim() })).await {
-                    Ok(_) => println!("Signed in to GitHub with the token from AEMU_GITHUB_TOKEN."),
-                    Err(error) => eprintln!("The token in AEMU_GITHUB_TOKEN was not accepted: {}", error.message),
-                }
-            }
+    core.fall_back().await;
+    let given_secret = std::env::var("AEMU_OAUTH_SECRET").unwrap_or_default();
+    if !given_secret.trim().is_empty() {
+        if crate::core::oauth_secret().is_empty() {
+            eprintln!("AEMU_OAUTH_SECRET does not look like a client secret, which is 40 letters and numbers. It is not used.");
+        } else {
+            println!("AEMU_OAUTH_SECRET is set. The runner asks GitHub before it gives up a sign-in, and cancels old sign-ins it replaces.");
         }
     }
     tokio::spawn(schedule::engine(core.clone()));

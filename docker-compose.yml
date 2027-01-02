@@ -7,6 +7,8 @@ services:
     environment:
       AEMU_NAME: "${AEMU_NAME:-My AEMU runner}"
       AEMU_SECRET_HASH: "${AEMU_SECRET_HASH:-}"
+      AEMU_GITHUB_TOKEN: "${AEMU_GITHUB_TOKEN:-}"
+      AEMU_OAUTH_SECRET: "${AEMU_OAUTH_SECRET:-}"
       AEMU_PROXIES: "${AEMU_PROXIES:-}"
       AEMU_PUBLIC_URL: "${AEMU_PUBLIC_URL:-}"
       AEMU_STUN_HOST: "${AEMU_STUN_HOST:-}"

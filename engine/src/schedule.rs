@@ -2139,6 +2139,7 @@ pub async fn engine(core: Arc<Core>) {
                     me.check_in().await;
                 } else {
                     me.resume().await;
+                    me.fall_back().await;
                 }
             });
         }

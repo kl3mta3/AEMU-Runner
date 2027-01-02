@@ -83,6 +83,8 @@ struct Refused {
 
 const REFUSED_TIMES: u32 = 5;
 const REFUSED_MS: u64 = 15 * 60_000;
+const SPARE_REFUSED_MS: u64 = 5 * 60 * 1000;
+const SPARE_RETRY_MS: u64 = 30 * 1000;
 const CANCELLED: &str = "GitHub confirmed that it cancelled this sign-in. That happens when AEMU is removed under Applications in your GitHub settings, or when one account has more than ten AEMU sign-ins, counting every computer, runner and phone.";
 
 pub enum Store {
@@ -307,6 +309,9 @@ pub struct Core {
     resuming: tokio::sync::Mutex<u64>,
     doubt: std::sync::atomic::AtomicBool,
     refused: Mutex<Refused>,
+    held: std::sync::atomic::AtomicBool,
+    spare_at: std::sync::atomic::AtomicU64,
+    spare_said: std::sync::atomic::AtomicBool,
     base: OnceLock<String>,
     pub(crate) db: crate::db::Db,
     pub(crate) me: OnceLock<std::sync::Weak<Core>>,
@@ -314,6 +319,26 @@ pub struct Core {
     pub(crate) busy: Mutex<std::collections::HashSet<String>>,
     pub(crate) jobs: Mutex<HashMap<String, Value>>,
     pub(crate) runner: std::sync::atomic::AtomicBool,
+}
+
+pub(crate) fn oauth_secret() -> String {
+    if !OAUTH_SECRET.is_empty() {
+        return OAUTH_SECRET.to_string();
+    }
+    let given = std::env::var("AEMU_OAUTH_SECRET").unwrap_or_default().trim().to_string();
+    if given.len() == 40 && given.chars().all(|c| c.is_ascii_hexdigit()) {
+        given
+    } else {
+        String::new()
+    }
+}
+
+pub(crate) fn spare_token() -> Option<String> {
+    let given = std::env::var("AEMU_GITHUB_TOKEN").unwrap_or_default().trim().to_string();
+    if given.len() < 20 || given.len() > 400 || !code_ok(&given) {
+        return None;
+    }
+    Some(given)
 }
 
 pub(crate) fn now() -> u64 {
@@ -1451,6 +1476,9 @@ impl Core {
             busy: Mutex::new(std::collections::HashSet::new()),
             jobs: Mutex::new(HashMap::new()),
             runner: std::sync::atomic::AtomicBool::new(false),
+            held: std::sync::atomic::AtomicBool::new(false),
+            spare_at: std::sync::atomic::AtomicU64::new(0),
+            spare_said: std::sync::atomic::AtomicBool::new(false),
             dev,
             key: random_hex(24),
             http: http_client(),
@@ -1549,17 +1577,56 @@ impl Core {
         if self.is_runner() {
             println!("The GitHub sign-in ended: {why}");
         }
-        self.fire("fault", "", "GitHub sign-in ended", &format!("{} is no longer signed in to GitHub: {why} Sign it in again.", if self.is_runner() { "An AEMU runner" } else { "AEMU" }));
+        let spare = self.spare();
+        if spare {
+            self.spare_at.store(0, std::sync::atomic::Ordering::Relaxed);
+            self.spare_said.store(false, std::sync::atomic::Ordering::Relaxed);
+        }
+        let next = if spare { "It is signing itself in again with the token in its settings." } else { "Sign it in again." };
+        self.fire("fault", "", "GitHub sign-in ended", &format!("{} is no longer signed in to GitHub: {why} {next}", if self.is_runner() { "An AEMU runner" } else { "AEMU" }));
+    }
+
+    pub(crate) fn spare(&self) -> bool {
+        self.is_runner() && !self.held.load(std::sync::atomic::Ordering::Relaxed) && spare_token().is_some()
+    }
+
+    pub(crate) async fn fall_back(&self) -> bool {
+        use std::sync::atomic::Ordering::Relaxed;
+        if self.signed_in() || !self.spare() || now() < self.spare_at.load(Relaxed) {
+            return false;
+        }
+        let Some(token) = spare_token() else { return false };
+        match self.set_token(token, None, 0).await {
+            Ok(()) => {
+                self.spare_at.store(0, Relaxed);
+                self.spare_said.store(false, Relaxed);
+                println!("Signed in to GitHub with the token from AEMU_GITHUB_TOKEN.");
+                true
+            }
+            Err(error) => {
+                let refused = error.status == 401;
+                self.spare_at.store(now() + if refused { SPARE_REFUSED_MS } else { SPARE_RETRY_MS }, Relaxed);
+                if !self.spare_said.swap(true, Relaxed) {
+                    if refused {
+                        println!("GitHub did not accept the token in AEMU_GITHUB_TOKEN. The runner tries it again every {} minutes. If it has expired or been deleted, put a new one in the runner's settings.", SPARE_REFUSED_MS / 60_000);
+                    } else {
+                        println!("GitHub could not be reached to sign in with AEMU_GITHUB_TOKEN ({}). The runner keeps trying.", error.message);
+                    }
+                }
+                false
+            }
+        }
     }
 
     async fn let_go(&self, token: &str) {
-        if !token.starts_with("gho_") || OAUTH_SECRET.is_empty() {
+        let secret = oauth_secret();
+        if !token.starts_with("gho_") || secret.is_empty() {
             return;
         }
         let _ = self
             .http
             .delete(format!("{}/applications/{OAUTH_CLIENT}/token", api_base()))
-            .basic_auth(OAUTH_CLIENT, Some(OAUTH_SECRET))
+            .basic_auth(OAUTH_CLIENT, Some(&secret))
             .header("Accept", "application/vnd.github+json")
             .timeout(std::time::Duration::from_secs(10))
             .json(&json!({ "access_token": token }))
@@ -1581,13 +1648,14 @@ impl Core {
     }
 
     async fn cancelled(&self, token: &str) -> Option<bool> {
-        if !token.starts_with("gho_") || OAUTH_SECRET.is_empty() {
+        let secret = oauth_secret();
+        if !token.starts_with("gho_") || secret.is_empty() {
             return None;
         }
         let answer = self
             .http
             .post(format!("{}/applications/{OAUTH_CLIENT}/token", api_base()))
-            .basic_auth(OAUTH_CLIENT, Some(OAUTH_SECRET))
+            .basic_auth(OAUTH_CLIENT, Some(&secret))
             .header("Accept", "application/vnd.github+json")
             .timeout(std::time::Duration::from_secs(10))
             .json(&json!({ "access_token": token }))
@@ -1715,6 +1783,7 @@ impl Core {
                 let before = self.store.load("login").and_then(|text| serde_json::from_str::<Value>(&text).ok()).and_then(|saved| saved["token"].as_str().map(String::from));
                 self.keep_login();
                 self.accepted();
+                self.held.store(false, std::sync::atomic::Ordering::Relaxed);
                 let _ = self.db.set_setting("signedOut", &Value::Null);
                 if let Some(old) = before.filter(|old| Some(old.as_str()) != self.token().ok().as_deref()) {
                     self.let_go(&old).await;
@@ -1865,6 +1934,7 @@ impl Core {
             "devicePoll" => self.device_poll().await,
             "logout" => {
                 let old = self.token().ok();
+                self.held.store(true, std::sync::atomic::Ordering::Relaxed);
                 self.sign_out();
                 let _ = self.db.set_setting("signedOut", &Value::Null);
                 if let Some(old) = old {
@@ -1915,6 +1985,8 @@ impl Core {
             "signedIn": session.token.is_some() && session.user.is_some(),
             "signedOut": self.db.setting("signedOut").unwrap_or(Value::Null),
             "retrying": session.token.is_none() && !session.resumed && self.keeps_login(),
+            "spare": self.spare(),
+            "checks": !oauth_secret().is_empty(),
             "user": session.user.as_ref().map(|user| json!({ "login": user["login"], "name": user["name"], "avatar": user["avatar_url"] })),
             "appReady": session.config.app.is_some() && session.secret.is_some(),
             "appName": session.config.app.as_ref().map(|app| app.name.clone()).unwrap_or_default(),
@@ -1971,6 +2043,9 @@ impl Core {
     }
 
     fn login_web(&self) -> Res {
+        if oauth_secret().is_empty() {
+            return Err(fail("This copy of AEMU was built without its GitHub app secret. Sign in with a code instead."));
+        }
         let state = random_hex(16);
         let mut session = self.session.lock().unwrap();
         session.device = None;
@@ -3433,7 +3508,7 @@ impl Core {
         }
         let body = json!({
             "client_id": OAUTH_CLIENT,
-            "client_secret": OAUTH_SECRET,
+            "client_secret": oauth_secret(),
             "code": code,
             "redirect_uri": format!("{}callback", self.base())
         });
@@ -3577,10 +3652,13 @@ mod tests {
 
     static USER: AtomicU16 = AtomicU16::new(200);
     static CHECK: AtomicU16 = AtomicU16::new(200);
+    static TURN: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+    const SPARE: &str = "ghp_spare000000000000000000000000000000";
 
     async fn github() {
         let door = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         std::env::set_var("AEMU_TEST_API", format!("http://{}", door.local_addr().unwrap()));
+        std::env::set_var("AEMU_OAUTH_SECRET", "a".repeat(40));
         tokio::spawn(async move {
             while let Ok((mut line, _)) = door.accept().await {
                 tokio::spawn(async move {
@@ -3618,6 +3696,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_sign_in_is_kept_until_github_cancels_it() {
+        let _turn = TURN.lock().await;
         github().await;
 
         says(200, 200);
@@ -3675,5 +3754,87 @@ mod tests {
         let core = saved();
         assert!(core.call("loginToken", json!({ "token": "gho_other" })).await.is_err());
         assert!(core.keeps_login());
+    }
+
+    fn on_a_runner() -> Core {
+        let core = saved();
+        core.set_runner();
+        core
+    }
+
+    #[tokio::test]
+    async fn a_runner_signs_itself_in_again_with_its_token() {
+        let _turn = TURN.lock().await;
+        github().await;
+        std::env::set_var("AEMU_GITHUB_TOKEN", SPARE);
+
+        says(200, 200);
+        let core = on_a_runner();
+        core.resume().await;
+        assert!(core.signed_in() && core.token().unwrap() == "gho_demo");
+        assert!(!core.fall_back().await);
+
+        says(401, 404);
+        core.check_in().await;
+        assert!(!core.signed_in() && core.state().unwrap()["spare"] == true);
+        assert!(!core.fall_back().await && !core.signed_in());
+        assert!(core.spare_at.load(Ordering::SeqCst) > now());
+        says(200, 200);
+        assert!(!core.fall_back().await);
+        core.spare_at.store(0, Ordering::SeqCst);
+        assert!(core.fall_back().await);
+        assert!(core.signed_in() && core.token().unwrap() == SPARE && core.keeps_login());
+        assert!(core.db.setting("signedOut").unwrap_or(Value::Null).is_null());
+
+        says(401, 503);
+        for _ in 0..8 {
+            core.check_in().await;
+            wait_over(&core);
+        }
+        core.refused.lock().unwrap().since = now() - REFUSED_MS - 1;
+        core.check_in().await;
+        assert!(!core.signed_in() && core.spare_at.load(Ordering::SeqCst) == 0);
+        says(200, 200);
+        assert!(core.fall_back().await && core.signed_in());
+
+        core.call("logout", json!({})).await.unwrap();
+        assert!(!core.signed_in() && !core.fall_back().await && core.state().unwrap()["spare"] == false);
+        core.call("loginToken", json!({ "token": "gho_again0000000000000" })).await.unwrap();
+        assert!(core.state().unwrap()["spare"] == true);
+
+        let desktop = Core::new(Store::memory(), true);
+        assert!(!desktop.fall_back().await && !desktop.signed_in());
+
+        std::env::set_var("AEMU_GITHUB_TOKEN", "short");
+        let core = on_a_runner();
+        says(401, 404);
+        core.resume().await;
+        assert!(!core.signed_in() && !core.fall_back().await && core.state().unwrap()["spare"] == false);
+        std::env::remove_var("AEMU_GITHUB_TOKEN");
+    }
+
+    #[tokio::test]
+    async fn the_secret_can_come_from_the_settings() {
+        let _turn = TURN.lock().await;
+        github().await;
+        assert!(Core::new(Store::memory(), true).state().unwrap()["checks"] == true);
+        if OAUTH_SECRET.is_empty() {
+            assert_eq!(oauth_secret(), "a".repeat(40));
+            says(401, 404);
+            let core = on_a_runner();
+            core.resume().await;
+            assert!(!core.signed_in() && !core.keeps_login());
+            for wrong in ["", "tooshort", &"z".repeat(40), &"a".repeat(41)] {
+                std::env::set_var("AEMU_OAUTH_SECRET", wrong);
+                assert!(oauth_secret().is_empty());
+            }
+            says(401, 404);
+            let core = on_a_runner();
+            core.resume().await;
+            assert!(!core.signed_in() && core.keeps_login());
+        } else {
+            std::env::set_var("AEMU_OAUTH_SECRET", "");
+            assert_eq!(oauth_secret(), OAUTH_SECRET);
+        }
     }
 }
