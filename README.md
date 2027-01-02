@@ -68,9 +68,30 @@ This listens on port 4790 of the machine. Put it behind HTTPS before pairing ove
 - **Everyone paired shares the runner.** There is one GitHub sign-in and one set of tasks per runner.
 - **Webhook calls need a key.** The address `/hook` on the runner lets other systems start, stop and check the runner's tasks. Every call needs a key made in AEMU under **Settings**, **Webhooks** and ticked for this runner, or GitHub's signature made with a key for GitHub. The runner keeps only a scrambled form of ordinary keys. After 10 wrong keys from one address, that address is refused for 15 minutes. With no keys, every call is refused.
 
+## Keep it signed in
+
+A runner signed in with the code keeps that sign-in through restarts and redeploys, but GitHub can still cancel it. To keep an always-on runner signed in without you, give it a GitHub token of its own. The token belongs to your GitHub account and has nothing to do with AEMU's own sign-in.
+
+1. On GitHub open **Settings**, **Developer settings**, **Personal access tokens**, **Tokens (classic)** and click **Generate new token (classic)**.
+2. Tick the scopes `repo`, `workflow`, `read:org` and `user`. Choose when it expires; **No expiration** never needs replacing.
+3. If the runner is signed in now, click **Sign out of GitHub** on its card in AEMU. The runner only uses the token when it is not signed in.
+4. Put the token in the runner's settings as `AEMU_GITHUB_TOKEN`: a line in its `.env` file, or an Environment Variable on Coolify.
+5. Restart or redeploy the runner.
+
+What the runner does with it:
+
+- **Whenever it is not signed in, it signs in with the token.** That is when it starts, and by itself if its sign-in ever ends while it is running.
+- **If GitHub refuses the token,** it has expired or been deleted. The runner's card and Monitor say it needs a new one, and a fault notification is sent. Until you replace it you can click **Sign the runner in to GitHub** and use a code. The runner also tries the token again every 5 minutes.
+- **If you sign the runner out from AEMU,** it stays signed out until it restarts or you sign it in again.
+- **The Monitor shows** "backup token set" while a token is in the settings, or "backup token refused, it needs a new one".
+
+The runner's log says `Signed in to GitHub with the token from AEMU_GITHUB_TOKEN` when it uses it.
+
+`AEMU_OAUTH_SECRET` is a second, optional setting, for a runner signed in with the code. It holds the client secret of the GitHub app your copy of AEMU signs in with. With it the runner asks GitHub whether a sign-in was really cancelled before giving it up, and cancels its old sign-in on GitHub when it is signed out or signed in again; the Monitor then shows "sign-in checks on". It does nothing for a runner that signs in with a token. See Settings below.
+
 ## Monitor
 
-Click **Monitor** on a runner in AEMU. It opens a window that shows what is running now, the runner's Scheduled Tasks, recent runs and paired devices. Recent runs are in a list of their own that scrolls and holds the last 200; two lists above it show only running or finished runs, or only those that succeeded, failed, were missed or were stopped. From it you can stop what is running, turn tasks on and off, run or remove them, revoke devices, clear the cache, refresh the secret, and turn the relay, the video relay, the ntfy server, webhooks and direct-connection checks on or off. Each switch is remembered by the runner and takes effect at once, with no restart. Making and editing tasks stays in the Schedule tab.
+Click **Monitor** on a runner in AEMU. It opens a window that shows what is running now, the runner's Scheduled Tasks, recent runs and paired devices. Recent runs are in a list of their own that scrolls and holds the last 200; two lists above it show only running or finished runs, or only those that succeeded, failed, were missed or were stopped. The line at the top also says whether a backup token is set or was refused, and whether sign-in checks are on. From it you can stop what is running, turn tasks on and off, run or remove them, revoke devices, clear the cache, refresh the secret, and turn the relay, the video relay, the ntfy server, webhooks and direct-connection checks on or off. Each switch is remembered by the runner and takes effect at once, with no restart. Making and editing tasks stays in the Schedule tab.
 
 - **Clear the cache** deletes the runner's own copies of your repositories. Nothing on GitHub is touched. It is refused while something is running.
 - **Refresh the secret** gives the runner a new secret straight away, with no restart. Paired devices stay paired. The runner remembers the new one itself; if you later change `AEMU_SECRET_HASH` in its settings, that value takes over.
@@ -151,7 +172,7 @@ Open the same UDP ports to the server if you use direct-connection checks or the
 | `AEMU_HOME` | Where it keeps its data (default `/data`; keep this on a volume) |
 | `AEMU_SECRET_HASH` | The hash of the runner's secret. AEMU makes the line for you with **Generate** |
 | `AEMU_PAIR_CODE` | Only used when no secret is set: your own pairing code, at least 8 letters or numbers |
-| `AEMU_GITHUB_TOKEN` | Optional. A GitHub personal access token that keeps the runner signed in without you. The runner uses it whenever it is not signed in: when it starts, and by itself if GitHub ends its sign-in, trying again every 5 minutes until GitHub accepts it. A classic token needs the scopes `repo`, `workflow`, `read:org` and `user`. Signing the runner out from AEMU holds until the runner restarts or is signed in again |
+| `AEMU_GITHUB_TOKEN` | Optional. A GitHub personal access token that keeps the runner signed in without you. The runner uses it whenever it is not signed in: when it starts, and by itself if GitHub ends its sign-in, trying again every 5 minutes until GitHub accepts it. If GitHub refuses the token because it expired or was deleted, the runner's card and Monitor in AEMU say it needs a new one, a fault notification is sent, and you can sign the runner in with a code until you replace it. A classic token needs the scopes `repo`, `workflow`, `read:org` and `user`. Signing the runner out from AEMU holds until the runner restarts or is signed in again |
 | `AEMU_OAUTH_SECRET` | Optional. The client secret of AEMU's GitHub app, 40 letters and numbers. With it the runner asks GitHub whether a sign-in was really cancelled before giving it up, and cancels the old sign-in on GitHub when it is signed out or signed in again. Without it the runner gives up a sign-in only after GitHub has refused it for 15 minutes |
 | `AEMU_VAULT_KEY` | 64 hex characters used to encrypt the runner's stored secrets; without it the runner makes its own key file in its data folder |
 | `AEMU_PAIR_LIMITS` | Set to `off` to turn the pairing rate limit and address blocking off completely. For testing only; the runner prints a warning when it starts |

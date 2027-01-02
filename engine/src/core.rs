@@ -312,6 +312,7 @@ pub struct Core {
     held: std::sync::atomic::AtomicBool,
     spare_at: std::sync::atomic::AtomicU64,
     spare_said: std::sync::atomic::AtomicBool,
+    spare_bad: std::sync::atomic::AtomicBool,
     base: OnceLock<String>,
     pub(crate) db: crate::db::Db,
     pub(crate) me: OnceLock<std::sync::Weak<Core>>,
@@ -1479,6 +1480,7 @@ impl Core {
             held: std::sync::atomic::AtomicBool::new(false),
             spare_at: std::sync::atomic::AtomicU64::new(0),
             spare_said: std::sync::atomic::AtomicBool::new(false),
+            spare_bad: std::sync::atomic::AtomicBool::new(false),
             dev,
             key: random_hex(24),
             http: http_client(),
@@ -1600,15 +1602,21 @@ impl Core {
             Ok(()) => {
                 self.spare_at.store(0, Relaxed);
                 self.spare_said.store(false, Relaxed);
+                self.spare_bad.store(false, Relaxed);
                 println!("Signed in to GitHub with the token from AEMU_GITHUB_TOKEN.");
                 true
             }
             Err(error) => {
                 let refused = error.status == 401;
                 self.spare_at.store(now() + if refused { SPARE_REFUSED_MS } else { SPARE_RETRY_MS }, Relaxed);
+                if refused && !self.spare_bad.swap(true, Relaxed) {
+                    self.spare_said.store(true, Relaxed);
+                    println!("GitHub refused the token in AEMU_GITHUB_TOKEN, so the runner needs a new one in its settings. Until then, sign it in with a code from AEMU. The runner also tries the token again every {} minutes.", SPARE_REFUSED_MS / 60_000);
+                    self.fire("fault", "", "Runner token refused", "GitHub refused the token in an AEMU runner's settings (AEMU_GITHUB_TOKEN), so it has expired or been deleted. Put a new token in the runner's settings. Until then, sign the runner in with a code from AEMU: Settings, Runners, Sign the runner in to GitHub.");
+                }
                 if !self.spare_said.swap(true, Relaxed) {
                     if refused {
-                        println!("GitHub did not accept the token in AEMU_GITHUB_TOKEN. The runner tries it again every {} minutes. If it has expired or been deleted, put a new one in the runner's settings.", SPARE_REFUSED_MS / 60_000);
+                        println!("GitHub still refuses the token in AEMU_GITHUB_TOKEN.");
                     } else {
                         println!("GitHub could not be reached to sign in with AEMU_GITHUB_TOKEN ({}). The runner keeps trying.", error.message);
                     }
@@ -1986,6 +1994,7 @@ impl Core {
             "signedOut": self.db.setting("signedOut").unwrap_or(Value::Null),
             "retrying": session.token.is_none() && !session.resumed && self.keeps_login(),
             "spare": self.spare(),
+            "spareRefused": self.is_runner() && spare_token().is_some() && self.spare_bad.load(std::sync::atomic::Ordering::Relaxed),
             "checks": !oauth_secret().is_empty(),
             "user": session.user.as_ref().map(|user| json!({ "login": user["login"], "name": user["name"], "avatar": user["avatar_url"] })),
             "appReady": session.config.app.is_some() && session.secret.is_some(),
@@ -3779,11 +3788,18 @@ mod tests {
         assert!(!core.signed_in() && core.state().unwrap()["spare"] == true);
         assert!(!core.fall_back().await && !core.signed_in());
         assert!(core.spare_at.load(Ordering::SeqCst) > now());
+        assert!(core.state().unwrap()["spareRefused"] == true);
         says(200, 200);
         assert!(!core.fall_back().await);
-        core.spare_at.store(0, Ordering::SeqCst);
+        core.call("loginToken", json!({ "token": "gho_bycode00000000000000" })).await.unwrap();
+        assert!(core.signed_in() && core.state().unwrap()["spareRefused"] == true);
+        says(401, 404);
+        core.check_in().await;
+        assert!(!core.signed_in() && core.spare_at.load(Ordering::SeqCst) == 0);
+        says(200, 200);
         assert!(core.fall_back().await);
         assert!(core.signed_in() && core.token().unwrap() == SPARE && core.keeps_login());
+        assert!(core.state().unwrap()["spareRefused"] == false);
         assert!(core.db.setting("signedOut").unwrap_or(Value::Null).is_null());
 
         says(401, 503);

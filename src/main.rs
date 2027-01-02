@@ -165,6 +165,7 @@ async fn about_for(runner: &Runner, device: &str, owner: bool) -> Value {
     found["signedOut"] = state["signedOut"].clone();
     found["retrying"] = state["retrying"].clone();
     found["spare"] = state["spare"].clone();
+    found["spareRefused"] = state["spareRefused"].clone();
     found["checks"] = state["checks"].clone();
     found["user"] = state["user"].clone();
     found["login"] = state["login"].clone();
